@@ -94,13 +94,15 @@ public class RedissonLockFacade {
 
         // 1. Lua Script 정의
         String script =
-                "local stock = redis.call('get', KEYS[1]) " +
-                        "if not stock then return -1 end " +
-                        "if tonumber(stock) >= tonumber(ARGV[1]) then " +
-                        "   return redis.call('decrby', KEYS[1], ARGV[1]) " +
-                        "else " +
-                        "   return -2 " +
-                        "end";
+            """
+            local stock = redis.call('get', KEYS[1])
+            if not stock then return -1 end
+            if tonumber(stock) >= tonumber(ARGV[1]) then
+                return redis.call('decrby', KEYS[1], ARGV[1])
+            else
+                return -2
+            end
+            """;
 
         // 2. 스크립트 실행
         // 핵심 포인트: StringCodec.INSTANCE를 주입하고, quantity도 String으로 변환해서 전달
