@@ -41,7 +41,8 @@ public class RedissonLockFacade {
             // 3. 락 획득에 성공했다면, 실제 트랜잭션이 걸린 비즈니스 로직 호출
             productService.decreaseStock(productId, quantity);
         } catch (InterruptedException e) {
-            throw new RuntimeException(e);
+            Thread.currentThread().interrupt(); // InterruptedException 복구
+            throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
         } finally {
             // 4. 로직이 다 끝났거나 예외가 발생해도 반드시 락을 해제
             if (lock.isLocked() && lock.isHeldByCurrentThread()) {
