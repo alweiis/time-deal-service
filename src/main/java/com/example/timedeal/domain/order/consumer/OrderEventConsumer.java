@@ -64,11 +64,6 @@ public class OrderEventConsumer {
 
             log.info("주문 처리 완료 (상품 ID: {}, 유저 ID: {})", orderEvent.productId(), orderEvent.userId());
         } catch (Exception e) {
-            // 인터럽트 상태 복구 (최상위 Exception을 잡을 때의 관례)
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
-
             log.error("주문 처리 중 에러 발생: {}", e.getMessage());
             throw e; // 재시도를 위해 다시 던짐
         } finally {
