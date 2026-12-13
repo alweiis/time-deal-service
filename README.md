@@ -93,19 +93,22 @@ docker compose up -d redis zookeeper kafka
 
 ### HTTP 부하 테스트
 
-[k6 스크립트](scripts/k6/scenarios/final-stress-test.js)는 Lua 주문 API에 30초 동안 최대 100 VU까지 부하를 올렸다가 줄입니다. 성공 기준은 HTTP `200`, 즉 접수 응답이며 DB 저장 결과까지는 확인하지 않습니다. 품절 응답도 check 실패로 집계되므로, 이 결과만으로 주문 처리 성능을 판단하지는 않습니다.
+k6 시나리오는 측정 목적별로 나눴고, 재고 선점 방식은 실행할 때 `-e TARGET=lock|lua`로 고릅니다.
+
+| 시나리오 | 확인하는 것 |
+|---|---|
+| [`order-contention.js`](scripts/k6/scenarios/order-contention.js) | 재고 100에 주문 1,000건을 동시에 보낸 뒤, 접수 수와 Redis·DB 재고, 저장된 주문 수가 맞는지 자동 판정합니다 |
+| [`order-throughput.js`](scripts/k6/scenarios/order-throughput.js) | 초당 요청 수를 고정하고(`-e RATE=`), 워밍업 뒤 60초 동안 주문 접수의 응답 시간과 누락된 요청을 잽니다 |
+| [`final-stress-test.js`](scripts/k6/scenarios/final-stress-test.js) | Lua 주문 API에 30초 동안 최대 100 VU까지 부하를 올렸다가 줄입니다. 성공 기준은 접수 응답(200)뿐이라 정합성은 확인하지 않습니다 |
 
 <details>
 <summary>부하 테스트 실행</summary>
 
-k6를 설치한 뒤 [실행 방법](#실행-방법과-api)대로 애플리케이션을 시작합니다. 상품 ID `1`을 호출하므로 새 DB에서 충분한 재고로 첫 상품을 만들어 둡니다. 준비 API는 기존 상품의 DB 재고를 늘려 주지 않습니다.
+k6를 설치한 뒤 [실행 방법](#실행-방법과-api)대로 애플리케이션을 시작합니다. 경합·처리량 시나리오는 시작할 때 준비 API로 상품 `1`의 DB 재고와 Redis 재고를 같은 값으로 다시 설정합니다.
 
 ```bash
-curl -X POST \
-  "http://localhost:8080/api/v1/admin/products/prepare?productId=1&stockQuantity=100000"
-
-k6 run --summary-export=/tmp/time-deal-k6-summary.json \
-  scripts/k6/scenarios/final-stress-test.js
+k6 run -e TARGET=lua scripts/k6/scenarios/order-contention.js
+k6 run -e TARGET=lua -e RATE=500 scripts/k6/scenarios/order-throughput.js
 ```
 
 </details>
