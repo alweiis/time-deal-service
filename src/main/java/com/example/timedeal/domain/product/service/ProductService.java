@@ -47,21 +47,21 @@ public class ProductService {
         productRepository.saveAndFlush(product);
     }
 
+    /**
+     * 부하 테스트 전에 상품의 DB 재고와 Redis 재고를 요청한 값으로 맞춘다.
+     * 상품이 이미 있으면 재고를 다시 설정해서, 반복 측정해도 같은 조건에서 시작하게 한다.
+     */
     @Transactional
     public void prepareProductForTest(Long productId, String name, Long price, Long stockQuantity) {
-        // 1. DB에 상품이 있는지 확인하고, 없으면 생성
         Product product = productRepository.findById(productId)
-                .orElseGet(() -> {
-                    // 존재하지 않으면 새로 생성
-                    return productRepository.save(new Product(name, price, stockQuantity));
-                });
+                .orElseGet(() -> productRepository.save(new Product(name, price, stockQuantity)));
+        product.resetStock(stockQuantity);
 
-        // 2. Redis 카운터 초기화 (DB 재고와 완전히 일치시킴)
         RAtomicLong stockCounter = redissonClient.getAtomicLong("product_stock:" + product.getId());
-        stockCounter.set(product.getStockQuantity());
+        stockCounter.set(stockQuantity);
 
         log.info("테스트 준비 완료 - 상품 ID: {}, 이름: {}, DB/Redis 재고: {}",
-                product.getId(), product.getName(), product.getStockQuantity());
+                product.getId(), product.getName(), stockQuantity);
     }
 
     @Transactional(readOnly = true)

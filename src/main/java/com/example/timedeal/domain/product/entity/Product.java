@@ -26,6 +26,13 @@ public class Product {
         this.stockQuantity = stockQuantity;
     }
 
+    public void resetStock(Long stockQuantity) {
+        if (stockQuantity < 0) {
+            throw new IllegalArgumentException("재고는 0 이상이어야 합니다.");
+        }
+        this.stockQuantity = stockQuantity;
+    }
+
     public void decreaseStock(Long quantity) {
         if (this.stockQuantity  - quantity < 0) {
             throw new IllegalArgumentException("재고가 부족합니다.");

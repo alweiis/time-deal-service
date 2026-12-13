@@ -195,13 +195,13 @@ curl -X POST "http://localhost:8080/api/v1/orders/lua/1" \
   -d '{"userId":100,"quantity":1}'
 ```
 
-준비 API는 기존 상품이 있으면 DB 재고를 변경하지 않고 Redis에 복사합니다. 신규 상품의 ID는 DB가 자동 생성하므로, 로그에서 실제 ID를 확인해 주문 URL에 사용합니다. 주문 처리 중에는 재고를 덮어쓰지 않도록 준비 API를 호출하지 않습니다.
+준비 API는 기존 상품이 있으면 DB 재고와 Redis 재고를 요청한 값으로 다시 설정합니다. 신규 상품의 ID는 DB가 자동 생성하므로, 로그에서 실제 ID를 확인해 주문 URL에 사용합니다. 주문 처리 중에는 재고를 덮어쓰지 않도록 준비 API를 호출하지 않습니다.
 
 | 엔드포인트 | 설명 |
 | --- | --- |
 | `POST /api/v1/orders/lua/{productId}` | Lua 기반 주문 접수 |
 | `POST /api/v1/orders/{productId}` | 분산 락 기반 주문 접수 |
-| `POST /api/v1/admin/products/prepare` | 테스트 상품 생성·재고 동기화 |
+| `POST /api/v1/admin/products/prepare` | 테스트 상품 생성·재고 재설정 |
 | `GET /api/v1/admin/products/{productId}/stock-status` | DB 재고, Redis 재고, 주문 수 조회 (부하 테스트 정합성 확인용) |
 | `GET /actuator/health` | 상태 확인 |
 | `GET /actuator/prometheus` | 메트릭 조회 |
