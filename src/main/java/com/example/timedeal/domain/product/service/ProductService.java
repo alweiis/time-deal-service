@@ -2,6 +2,8 @@ package com.example.timedeal.domain.product.service;
 
 import com.example.timedeal.common.exception.BusinessException;
 import com.example.timedeal.common.exception.ErrorCode;
+import com.example.timedeal.domain.order.repository.OrderRepository;
+import com.example.timedeal.domain.product.dto.StockStatusResponse;
 import com.example.timedeal.domain.product.entity.Product;
 import com.example.timedeal.domain.product.repository.ProductRepository;
 import lombok.RequiredArgsConstructor;
@@ -17,6 +19,7 @@ import org.springframework.transaction.annotation.Transactional;
 public class ProductService {
 
     private final ProductRepository productRepository;
+    private final OrderRepository orderRepository;
     private final RedissonClient redissonClient;
 
     @Transactional
@@ -59,5 +62,21 @@ public class ProductService {
 
         log.info("테스트 준비 완료 - 상품 ID: {}, 이름: {}, DB/Redis 재고: {}",
                 product.getId(), product.getName(), product.getStockQuantity());
+    }
+
+    @Transactional(readOnly = true)
+    public StockStatusResponse getStockStatus(Long productId) {
+        Product product = productRepository.findById(productId)
+                .orElseThrow(() -> new BusinessException(ErrorCode.PRODUCT_NOT_FOUND));
+
+        RAtomicLong stockCounter = redissonClient.getAtomicLong("product_stock:" + productId);
+        Long redisStock = stockCounter.isExists() ? stockCounter.get() : null;
+
+        return new StockStatusResponse(
+                productId,
+                product.getStockQuantity(),
+                redisStock,
+                orderRepository.countByProductId(productId)
+        );
     }
 }

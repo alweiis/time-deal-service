@@ -202,6 +202,7 @@ curl -X POST "http://localhost:8080/api/v1/orders/lua/1" \
 | `POST /api/v1/orders/lua/{productId}` | Lua 기반 주문 접수 |
 | `POST /api/v1/orders/{productId}` | 분산 락 기반 주문 접수 |
 | `POST /api/v1/admin/products/prepare` | 테스트 상품 생성·재고 동기화 |
+| `GET /api/v1/admin/products/{productId}/stock-status` | DB 재고, Redis 재고, 주문 수 조회 (부하 테스트 정합성 확인용) |
 | `GET /actuator/health` | 상태 확인 |
 | `GET /actuator/prometheus` | 메트릭 조회 |
 

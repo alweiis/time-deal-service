@@ -1,5 +1,7 @@
 package com.example.timedeal.domain.product.controller;
 
+import com.example.timedeal.common.response.ApiResponse;
+import com.example.timedeal.domain.product.dto.StockStatusResponse;
 import com.example.timedeal.domain.product.service.ProductService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.*;
@@ -20,5 +22,10 @@ public class ProductAdminController {
     ) {
         productService.prepareProductForTest(productId, name, price, stockQuantity);
         return "테스트 데이터 준비 완료 (DB & Redis)";
+    }
+
+    @GetMapping("/{productId}/stock-status")
+    public ApiResponse<StockStatusResponse> getStockStatus(@PathVariable Long productId) {
+        return ApiResponse.success(productService.getStockStatus(productId));
     }
 }
