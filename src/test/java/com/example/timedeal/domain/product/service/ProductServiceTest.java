@@ -37,7 +37,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 @SpringBootTest
 class ProductServiceTest {
-
     @Autowired
     private ProductService productService;
 
@@ -46,7 +45,7 @@ class ProductServiceTest {
 
     @Autowired
     private OptimisticLockFacade optimisticLockFacade;
-    private Product savedProduct;
+
     @Autowired
     private RedissonLockFacade redissonLockFacade;
 
@@ -58,6 +57,8 @@ class ProductServiceTest {
 
     @Autowired
     private KafkaTemplate<String, Object> kafkaTemplate;
+
+    private Product savedProduct;
 
     // 모든 테스트는 DB와 Redis 재고가 10개인 상품으로 시작한다
     @BeforeEach
@@ -76,6 +77,7 @@ class ProductServiceTest {
         redissonClient.getKeys().flushdb();
     }
 
+    // ===== DB 재고를 직접 차감하는 방식 =====
     @Test
     @DisplayName("동시에 100명이 1개씩 주문해도 재고가 0이 되어야 한다")
     void decreaseStock_concurrency_issue() throws InterruptedException {
@@ -152,6 +154,7 @@ class ProductServiceTest {
         assertDbSoldOutWithoutOversell(productId, result, 10);
     }
 
+    // ===== 주문 접수: Redis에서 재고를 선점하고 Kafka로 주문 이벤트 발행 =====
     @Test
     @DisplayName("분산 락 경로: 재고 10개에 100명이 동시에 주문하면 10건만 성공하고 초과 판매가 없다")
     void distributed_lock_no_oversell() throws InterruptedException {
@@ -162,23 +165,6 @@ class ProductServiceTest {
                 withTraceId(() -> redissonLockFacade.decreaseStockAndCreateOrder(productId, userIds.incrementAndGet(), 1L)), 100);
 
         assertSoldOutWithoutOversell(productId, result, 10);
-    }
-
-    @Test
-    @DisplayName("장애 상황 시뮬레이션: 재시도 3번 후 DLQ로 이동해야 한다")
-    void dlq_test() throws InterruptedException {
-        // given (재고가 없는 상품 ID 발송)
-        // 게이트키퍼(redis)를 통과하기 위해 999L 상품에 가짜 재고 1개를 넣는다
-        long dummyProductId = 999L;
-        RAtomicLong stockCounter = redissonClient.getAtomicLong("product_stock:" + dummyProductId);
-        stockCounter.set(1L);
-
-        // when : 존재하지 않는 상품 ID(999L)로 주문 요청
-        redissonLockFacade.decreaseStockAndCreateOrder(999L, 1L, 1L);
-
-        // then: 3번 재시도(2초 간격)와 DLT 이동을 위해 10초 대
-        System.out.println("===== DLQ 재처리 및 격리 대기 중 (10초) =====");
-        Thread.sleep(10000);
     }
 
     @Test
@@ -193,6 +179,7 @@ class ProductServiceTest {
         assertSoldOutWithoutOversell(productId, result, 10);
     }
 
+    // ===== Consumer의 주문 처리: 중복과 실패 =====
     @Test
     @DisplayName("멱등성 테스트: 동일한 traceId를 가진 이벤트가 중복 유입되어도 주문은 1번만 처리된다")
     void idempotency_test() {
@@ -257,60 +244,24 @@ class ProductServiceTest {
         System.out.println("====== [2차 검증] 멱등성 방어 성공: 중복 메시지가 안전하게 무시되었습니다 ======");
     }
 
-    // DB와 Redis 재고를 같은 값으로 맞춘 상품을 만든다
-    private Product createTestProduct(String name, long price, long stock) {
-        Product product = new Product(name, price, stock);
-        Product savedProduct = productRepository.saveAndFlush(product);
+    @Test
+    @DisplayName("장애 상황 시뮬레이션: 재시도 3번 후 DLQ로 이동해야 한다")
+    void dlq_test() throws InterruptedException {
+        // given (재고가 없는 상품 ID 발송)
+        // 게이트키퍼(redis)를 통과하기 위해 999L 상품에 가짜 재고 1개를 넣는다
+        long dummyProductId = 999L;
+        RAtomicLong stockCounter = redissonClient.getAtomicLong("product_stock:" + dummyProductId);
+        stockCounter.set(1L);
 
-        RAtomicLong stockCounter = redissonClient.getAtomicLong("product_stock:" + savedProduct.getId());
-        stockCounter.set(stock);
+        // when : 존재하지 않는 상품 ID(999L)로 주문 요청
+        redissonLockFacade.decreaseStockAndCreateOrder(999L, 1L, 1L);
 
-        return savedProduct;
+        // then: 3번 재시도(2초 간격)와 DLT 이동을 위해 10초 대
+        System.out.println("===== DLQ 재처리 및 격리 대기 중 (10초) =====");
+        Thread.sleep(10000);
     }
 
-    // 주문 이벤트마다 고유한 traceId를 넣는다. 없으면 모두 "system"이 되어 Consumer 멱등성 검사에서 첫 건 외에는 Skip된다.
-    private Runnable withTraceId(Runnable task) {
-        return () -> {
-            MDC.put("traceId", UUID.randomUUID().toString());
-            try {
-                task.run();
-            } finally {
-                MDC.clear();
-            }
-        };
-    }
-
-    // 재고만큼만 성공하고, 나머지는 모두 품절로 실패하며, Redis·DB 재고와 주문 수가 맞는지 확인한다.
-    private void assertSoldOutWithoutOversell(Long productId, ConcurrencyResult result, int stock) {
-        assertThat(result.successCount()).isEqualTo(stock);
-        assertThat(result.failures())
-                .hasSize(result.failureCount())
-                .allSatisfy(e -> assertThat(e)
-                        .isInstanceOfSatisfying(BusinessException.class,
-                                be -> assertThat(be.getErrorCode()).isEqualTo(ErrorCode.OUT_OF_STOCK)));
-        assertThat(redissonClient.getAtomicLong("product_stock:" + productId).get()).isZero();
-
-        // DB 재고와 주문은 Consumer가 비동기로 처리한다
-        Awaitility.await()
-                .atMost(Duration.ofSeconds(15))
-                .pollInterval(Duration.ofMillis(500))
-                .untilAsserted(() -> {
-                    assertThat(productRepository.findById(productId).orElseThrow().getStockQuantity()).isZero();
-                    assertThat(orderRepository.countByProductId(productId)).isEqualTo(stock);
-                });
-    }
-
-    // DB에서 직접 재고를 차감하는 경로: 재고만큼만 성공하고, 나머지는 모두 재고 부족으로 실패하며, DB 재고가 0인지 확인한다.
-    private void assertDbSoldOutWithoutOversell(Long productId, ConcurrencyResult result, int stock) {
-        assertThat(result.successCount()).isEqualTo(stock);
-        assertThat(result.failures())
-                .hasSize(result.failureCount())
-                .allSatisfy(e -> assertThat(e)
-                        .isInstanceOf(IllegalArgumentException.class)
-                        .hasMessage("재고가 부족합니다."));
-        assertThat(productRepository.findById(productId).orElseThrow().getStockQuantity()).isZero();
-    }
-
+    // ===== 헬퍼 메서드 =====
     // 작업을 스레드 32개로 threadCount번 동시에 실행하고, 성공·실패 수와 실패 예외를 모아 돌려준다.
     // 30초 안에 끝나지 않으면 테스트를 실패시킨다.
     private ConcurrencyResult runConcurrently(Runnable task, int threadCount) throws InterruptedException {
@@ -349,5 +300,59 @@ class ProductServiceTest {
 
     // 동시 실행이 모두 끝난 뒤의 결과. 실패 목록은 바꿀 수 없다.
     private record ConcurrencyResult(int successCount, int failureCount, List<Exception> failures) {
+    }
+
+    // 주문 이벤트마다 고유한 traceId를 넣는다. 없으면 모두 "system"이 되어 Consumer 멱등성 검사에서 첫 건 외에는 Skip된다.
+    private Runnable withTraceId(Runnable task) {
+        return () -> {
+            MDC.put("traceId", UUID.randomUUID().toString());
+            try {
+                task.run();
+            } finally {
+                MDC.clear();
+            }
+        };
+    }
+
+    // DB에서 직접 재고를 차감하는 경로: 재고만큼만 성공하고, 나머지는 모두 재고 부족으로 실패하며, DB 재고가 0인지 확인한다.
+    private void assertDbSoldOutWithoutOversell(Long productId, ConcurrencyResult result, int stock) {
+        assertThat(result.successCount()).isEqualTo(stock);
+        assertThat(result.failures())
+                .hasSize(result.failureCount())
+                .allSatisfy(e -> assertThat(e)
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessage("재고가 부족합니다."));
+        assertThat(productRepository.findById(productId).orElseThrow().getStockQuantity()).isZero();
+    }
+
+    // 재고만큼만 성공하고, 나머지는 모두 품절로 실패하며, Redis·DB 재고와 주문 수가 맞는지 확인한다.
+    private void assertSoldOutWithoutOversell(Long productId, ConcurrencyResult result, int stock) {
+        assertThat(result.successCount()).isEqualTo(stock);
+        assertThat(result.failures())
+                .hasSize(result.failureCount())
+                .allSatisfy(e -> assertThat(e)
+                        .isInstanceOfSatisfying(BusinessException.class,
+                                be -> assertThat(be.getErrorCode()).isEqualTo(ErrorCode.OUT_OF_STOCK)));
+        assertThat(redissonClient.getAtomicLong("product_stock:" + productId).get()).isZero();
+
+        // DB 재고와 주문은 Consumer가 비동기로 처리한다
+        Awaitility.await()
+                .atMost(Duration.ofSeconds(15))
+                .pollInterval(Duration.ofMillis(500))
+                .untilAsserted(() -> {
+                    assertThat(productRepository.findById(productId).orElseThrow().getStockQuantity()).isZero();
+                    assertThat(orderRepository.countByProductId(productId)).isEqualTo(stock);
+                });
+    }
+
+    // DB와 Redis 재고를 같은 값으로 맞춘 상품을 만든다
+    private Product createTestProduct(String name, long price, long stock) {
+        Product product = new Product(name, price, stock);
+        Product savedProduct = productRepository.saveAndFlush(product);
+
+        RAtomicLong stockCounter = redissonClient.getAtomicLong("product_stock:" + savedProduct.getId());
+        stockCounter.set(stock);
+
+        return savedProduct;
     }
 }
