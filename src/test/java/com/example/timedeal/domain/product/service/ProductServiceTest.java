@@ -1,5 +1,7 @@
 package com.example.timedeal.domain.product.service;
 
+import com.example.timedeal.common.exception.BusinessException;
+import com.example.timedeal.common.exception.ErrorCode;
 import com.example.timedeal.domain.order.event.OrderEvent;
 import com.example.timedeal.domain.order.repository.OrderRepository;
 import com.example.timedeal.domain.product.entity.Product;
@@ -20,10 +22,16 @@ import org.springframework.messaging.Message;
 import org.springframework.messaging.support.MessageBuilder;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -49,8 +57,9 @@ class ProductServiceTest {
     private OrderRepository orderRepository;
 
     @Autowired
-    KafkaTemplate<String, Object> kafkaTemplate;
+    private KafkaTemplate<String, Object> kafkaTemplate;
 
+    // 모든 테스트는 DB와 Redis 재고가 10개인 상품으로 시작한다
     @BeforeEach
     void setUp() {
         Product product = new Product("아이폰 17", 1500000L, 10L);
@@ -103,148 +112,56 @@ class ProductServiceTest {
     }
 
     @Test
-    @DisplayName("비관적 락을 적용하면 100명이 동시에 주문해도 재고가 정확히 0이 된다")
+    @DisplayName("비관적 락: 재고 10개에 100명이 동시에 차감하면 10건만 성공하고 DB 재고가 0이 된다")
     void decreaseStock_pessimistic_lock() throws InterruptedException {
-        // given
-        int threadCount = 100;
-        ExecutorService executorService = Executors.newFixedThreadPool(32);
-        CountDownLatch latch = new CountDownLatch(threadCount);
+        Long productId = savedProduct.getId();
 
-        long startTime = System.currentTimeMillis();
+        ConcurrencyResult result = runConcurrently(
+                () -> productService.decreaseStockWithPessimisticLock(productId, 1L), 100);
 
-        // when
-        for (int i = 0; i < threadCount; i++) {
-            executorService.submit(() -> {
-                try {
-                    productService.decreaseStockWithPessimisticLock(savedProduct.getId(), 1L);
-                } finally {
-                    latch.countDown();
-                }
-            });
-        }
-        latch.await();
-        long endTime = System.currentTimeMillis();
-
-        // then
-        Product findProduct = productRepository.findById(savedProduct.getId()).orElseThrow();
-        System.out.println("===== [비관적 락] 100명 주문 후 남은 실제 재고: " + findProduct.getStockQuantity() + " =====");
-        System.out.println("===== [낙관적 락] 실행 시간: " + (endTime - startTime) + " =====");
-        assertThat(findProduct.getStockQuantity()).isEqualTo(0L);
+        assertDbSoldOutWithoutOversell(productId, result, 10);
     }
 
     @Test
-    @DisplayName("낙관적 락을 적용하면 100명이 동시에 주문해도 재고가 0이 된다")
+    @DisplayName("낙관적 락: 재고 10개에 100명이 동시에 차감하면 10건만 성공하고 DB 재고가 0이 된다")
     void decreaseStock_optimistic_lock() throws InterruptedException {
-        int threadCount = 100;
-        ExecutorService executorService = Executors.newFixedThreadPool(32);
-        CountDownLatch latch = new CountDownLatch(threadCount);
+        Long productId = savedProduct.getId();
 
-        long startTime = System.currentTimeMillis();
-        for (int i = 0; i < threadCount; i++) {
-            executorService.submit(() -> {
-                try {
-                    optimisticLockFacade.decreaseStock(savedProduct.getId(), 1L);
-                } catch (InterruptedException e) {
-                    throw new RuntimeException(e);
-                } finally {
-                    latch.countDown();
-                }
-            });
-        }
+        ConcurrencyResult result = runConcurrently(() -> {
+            try {
+                optimisticLockFacade.decreaseStock(productId, 1L);
+            } catch (InterruptedException e) {
+                // Facade가 checked 예외인 InterruptedException을 던지므로 Runnable 안에서 처리한다.
+                // 인터럽트 상태를 복구한 뒤 실패로 센다.
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
+        }, 100);
 
-        latch.await();
-        long endTime = System.currentTimeMillis();
-
-        Product findProduct = productRepository.findById(savedProduct.getId()).orElseThrow();
-        System.out.println("===== [낙관적 락] 남은 재고: " +  findProduct.getStockQuantity() + " =====");
-        System.out.println("===== [낙관적 락] 실행 시간: " + (endTime - startTime) + " =====");
-        assertThat(findProduct.getStockQuantity()).isEqualTo(0L);
+        assertDbSoldOutWithoutOversell(productId, result, 10);
     }
 
     @Test
-    @DisplayName("Redis 분산 락을 적용하면 100명이 동시에 주문해도 재고가 0이 된다")
+    @DisplayName("Redis 분산 락(DB 직접 차감): 재고 10개에 100명이 동시에 차감하면 10건만 성공하고 DB 재고가 0이 된다")
     void decreaseStock_redisson_lock() throws InterruptedException {
-        // given
-        int threadCount = 100;
-        ExecutorService executorService = Executors.newFixedThreadPool(32);
-        CountDownLatch latch = new CountDownLatch(threadCount);
+        Long productId = savedProduct.getId();
 
-        long startTime = System.currentTimeMillis();
+        ConcurrencyResult result = runConcurrently(
+                () -> redissonLockFacade.decreaseStock(productId, 1L), 100);
 
-        // when
-        for (int i = 0; i < threadCount; i++) {
-            executorService.submit(() -> {
-                try {
-                    redissonLockFacade.decreaseStock(savedProduct.getId(), 1L);
-                } finally {
-                    latch.countDown();
-                }
-            });
-        }
-
-        latch.await();
-        long endTime = System.currentTimeMillis();
-
-        // then
-        Product findProduct = productRepository.findById(savedProduct.getId()).orElseThrow();
-        System.out.println("====== [Redis 분산 락] 남은 재고: " + findProduct.getStockQuantity() + " ======");
-        System.out.println("====== [Redis 분산 락] 실행 시간: " + (endTime - startTime) + "ms ======");
-
-        assertThat(findProduct.getStockQuantity()).isEqualTo(0L);
+        assertDbSoldOutWithoutOversell(productId, result, 10);
     }
 
     @Test
-    @DisplayName("최종 테스트: 재고는 0이 되고, 주문 내역은 정확히 10건이 생성되어야 한다")
-    void final_time_deal_test() throws InterruptedException {
-        //given
-        int threadCount = 100;
-        ExecutorService executorService = Executors.newFixedThreadPool(32);
-        CountDownLatch latch = new CountDownLatch(threadCount);
+    @DisplayName("분산 락 경로: 재고 10개에 100명이 동시에 주문하면 10건만 성공하고 초과 판매가 없다")
+    void distributed_lock_no_oversell() throws InterruptedException {
+        Long productId = savedProduct.getId();
+        AtomicLong userIds = new AtomicLong();
 
-        //when
-        for (int i = 0; i < threadCount; i++) {
-            long userId = (long) i;
+        ConcurrencyResult result = runConcurrently(
+                withTraceId(() -> redissonLockFacade.decreaseStockAndCreateOrder(productId, userIds.incrementAndGet(), 1L)), 100);
 
-            executorService.submit(() -> {
-                try {
-                    // 스레드마다 고유한 가짜 TraceID를 강제로 주입하여 실제 환경 시뮬레이션
-                    MDC.put("traceId", UUID.randomUUID().toString());
-
-                    // Redis 카운터 -> Kafka 발행 로직이 담긴 파사드 호출
-                    redissonLockFacade.decreaseStockAndCreateOrder(savedProduct.getId(), userId, 1L);
-                } finally {
-                    // 스레드 풀 사용 시 반드시 clear()로 데이터를 비워주어야 함 (Memory Leak 방지)
-                    MDC.clear();
-                    latch.countDown();
-                }
-            });
-        }
-
-        latch.await();
-
-        System.out.println("====== 카프카 컨슈머 비동기 처리 대기 (최대 15초) ======");
-
-        // then
-        // Thread.sleep(10000) 대신 Awaitility 사용: 최대 15초까지 대기하며, 1초마다 검증 로직을 실행해 봅니다.
-        Awaitility.await()
-                .atMost(Duration.ofSeconds(15))
-                .pollInterval(Duration.ofSeconds(1))
-                .untilAsserted(() -> {
-                    Product findProduct = productRepository.findById(savedProduct.getId()).orElseThrow();
-
-                    // 검증 1: DB 재고가 정확히 0인지 확인
-                    assertThat(findProduct.getStockQuantity()).isEqualTo(0L);
-
-                    // 검증 2: Redis 카운터가 0 이하로 내려갔는지 확인
-                    RAtomicLong stockCounter = redissonClient.getAtomicLong("product_stock:" + savedProduct.getId());
-                    assertThat(stockCounter.get()).isEqualTo(0L);
-
-                    // 검증 3: 주문 테이블에 데이터가 10개 쌓였는가?
-                    long orderCount = orderRepository.count();
-                    assertThat(orderCount).isEqualTo(10L);
-                });
-
-        System.out.println("====== 비동기 테스트 완벽 통과! ======");
+        assertSoldOutWithoutOversell(productId, result, 10);
     }
 
     @Test
@@ -265,27 +182,15 @@ class ProductServiceTest {
     }
 
     @Test
-    @DisplayName("성능 비교: 분산 락 vs Lua Script")
-    void compare_performance() throws InterruptedException {
-        int threadCount = 100;
+    @DisplayName("Lua 경로: 재고 10개에 100명이 동시에 주문하면 10건만 성공하고 초과 판매가 없다")
+    void lua_script_no_oversell() throws InterruptedException {
         Long productId = savedProduct.getId();
+        AtomicLong userIds = new AtomicLong();
 
-        // 1. 분산 락 방식 측정
-        long startLock = System.currentTimeMillis();
-        runConcurrencyTest(() -> redissonLockFacade.decreaseStockAndCreateOrder(productId, 1L, 1L), threadCount);
-        long endLock = System.currentTimeMillis();
+        ConcurrencyResult result = runConcurrently(
+                withTraceId(() -> redissonLockFacade.decreaseStockWithLua(productId, userIds.incrementAndGet(), 1L)), 100);
 
-        // 2. Redis 초기화 (비교를 위해 다시 100개 세팅)
-        redissonClient.getAtomicLong("product_stock:" + productId).set(100L);
-
-        // 3. Lua Script 방식 측정
-        long startLua = System.currentTimeMillis();
-        runConcurrencyTest(() -> redissonLockFacade.decreaseStockWithLua(productId, 1L, 1L), threadCount);
-        long endLua = System.currentTimeMillis();
-
-        System.out.println("====== 결과 보고 ======");
-        System.out.println("분산 락 방식 소요 시간: " + (endLock - startLock) + "ms");
-        System.out.println("Lua Script 방식 소요 시간: " + (endLua - startLua) + "ms");
+        assertSoldOutWithoutOversell(productId, result, 10);
     }
 
     @Test
@@ -352,6 +257,7 @@ class ProductServiceTest {
         System.out.println("====== [2차 검증] 멱등성 방어 성공: 중복 메시지가 안전하게 무시되었습니다 ======");
     }
 
+    // DB와 Redis 재고를 같은 값으로 맞춘 상품을 만든다
     private Product createTestProduct(String name, long price, long stock) {
         Product product = new Product(name, price, stock);
         Product savedProduct = productRepository.saveAndFlush(product);
@@ -362,19 +268,86 @@ class ProductServiceTest {
         return savedProduct;
     }
 
-    // 헬퍼 메서드
-    private void runConcurrencyTest(Runnable task, int threadCount) throws InterruptedException {
+    // 주문 이벤트마다 고유한 traceId를 넣는다. 없으면 모두 "system"이 되어 Consumer 멱등성 검사에서 첫 건 외에는 Skip된다.
+    private Runnable withTraceId(Runnable task) {
+        return () -> {
+            MDC.put("traceId", UUID.randomUUID().toString());
+            try {
+                task.run();
+            } finally {
+                MDC.clear();
+            }
+        };
+    }
+
+    // 재고만큼만 성공하고, 나머지는 모두 품절로 실패하며, Redis·DB 재고와 주문 수가 맞는지 확인한다.
+    private void assertSoldOutWithoutOversell(Long productId, ConcurrencyResult result, int stock) {
+        assertThat(result.successCount()).isEqualTo(stock);
+        assertThat(result.failures())
+                .hasSize(result.failureCount())
+                .allSatisfy(e -> assertThat(e)
+                        .isInstanceOfSatisfying(BusinessException.class,
+                                be -> assertThat(be.getErrorCode()).isEqualTo(ErrorCode.OUT_OF_STOCK)));
+        assertThat(redissonClient.getAtomicLong("product_stock:" + productId).get()).isZero();
+
+        // DB 재고와 주문은 Consumer가 비동기로 처리한다
+        Awaitility.await()
+                .atMost(Duration.ofSeconds(15))
+                .pollInterval(Duration.ofMillis(500))
+                .untilAsserted(() -> {
+                    assertThat(productRepository.findById(productId).orElseThrow().getStockQuantity()).isZero();
+                    assertThat(orderRepository.countByProductId(productId)).isEqualTo(stock);
+                });
+    }
+
+    // DB에서 직접 재고를 차감하는 경로: 재고만큼만 성공하고, 나머지는 모두 재고 부족으로 실패하며, DB 재고가 0인지 확인한다.
+    private void assertDbSoldOutWithoutOversell(Long productId, ConcurrencyResult result, int stock) {
+        assertThat(result.successCount()).isEqualTo(stock);
+        assertThat(result.failures())
+                .hasSize(result.failureCount())
+                .allSatisfy(e -> assertThat(e)
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessage("재고가 부족합니다."));
+        assertThat(productRepository.findById(productId).orElseThrow().getStockQuantity()).isZero();
+    }
+
+    // 작업을 스레드 32개로 threadCount번 동시에 실행하고, 성공·실패 수와 실패 예외를 모아 돌려준다.
+    // 30초 안에 끝나지 않으면 테스트를 실패시킨다.
+    private ConcurrencyResult runConcurrently(Runnable task, int threadCount) throws InterruptedException {
+        AtomicInteger successCount = new AtomicInteger(0);
+        AtomicInteger failureCount = new AtomicInteger(0);
+        List<Exception> failures = Collections.synchronizedList(new ArrayList<>());
+
         ExecutorService executorService = Executors.newFixedThreadPool(32);
         CountDownLatch latch = new CountDownLatch(threadCount);
-        for (int i = 0; i < threadCount; i++) {
-            executorService.submit(() -> {
-                try {
-                    task.run();
-                } finally {
-                    latch.countDown();
-                }
-            });
+        try {
+            for (int i = 0; i < threadCount; i++) {
+                executorService.submit(() -> {
+                    try {
+                        task.run();
+                        successCount.incrementAndGet();
+                    } catch (Exception e) {
+                        failureCount.incrementAndGet();
+                        failures.add(e);
+                    } finally {
+                        latch.countDown();
+                    }
+                });
+            }
+            boolean completed = latch.await(30, TimeUnit.SECONDS);
+            assertThat(completed)
+                    .as("작업 %d건 중 %d건이 30초 안에 끝나지 않았다", threadCount, latch.getCount())
+                    .isTrue();
+        } finally {
+            executorService.shutdown();
+            if (!executorService.awaitTermination(5, TimeUnit.SECONDS)) {
+                executorService.shutdownNow();
+            }
         }
-        latch.await();
+        return new ConcurrencyResult(successCount.get(), failureCount.get(), List.copyOf(failures));
+    }
+
+    // 동시 실행이 모두 끝난 뒤의 결과. 실패 목록은 바꿀 수 없다.
+    private record ConcurrencyResult(int successCount, int failureCount, List<Exception> failures) {
     }
 }
