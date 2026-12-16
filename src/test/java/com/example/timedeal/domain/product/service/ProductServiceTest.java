@@ -316,9 +316,9 @@ class ProductServiceTest {
         };
     }
 
-    // DB에서 직접 재고를 차감하는 경로: 재고만큼만 성공하고, 나머지는 모두 재고 부족으로 실패하며, DB 재고가 0인지 확인한다.
-    private void assertDbSoldOutWithoutOversell(Long productId, ConcurrencyResult result, int stock) {
-        assertThat(result.successCount()).isEqualTo(stock);
+    // DB에서 직접 재고를 차감하는 경로: 처음 재고만큼만 성공하고, 나머지는 모두 재고 부족으로 실패하며, DB 재고가 0인지 확인한다.
+    private void assertDbSoldOutWithoutOversell(Long productId, ConcurrencyResult result, int initialStock) {
+        assertThat(result.successCount()).isEqualTo(initialStock);
         assertThat(result.failures())
                 .hasSize(result.failureCount())
                 .allSatisfy(e -> assertThat(e)
@@ -327,9 +327,9 @@ class ProductServiceTest {
         assertThat(productRepository.findById(productId).orElseThrow().getStockQuantity()).isZero();
     }
 
-    // 재고만큼만 성공하고, 나머지는 모두 품절로 실패하며, Redis·DB 재고와 주문 수가 맞는지 확인한다.
-    private void assertSoldOutWithoutOversell(Long productId, ConcurrencyResult result, int stock) {
-        assertThat(result.successCount()).isEqualTo(stock);
+    // 처음 재고만큼만 성공하고, 나머지는 모두 품절로 실패하며, Redis·DB 재고와 주문 수가 맞는지 확인한다.
+    private void assertSoldOutWithoutOversell(Long productId, ConcurrencyResult result, int initialStock) {
+        assertThat(result.successCount()).isEqualTo(initialStock);
         assertThat(result.failures())
                 .hasSize(result.failureCount())
                 .allSatisfy(e -> assertThat(e)
@@ -343,7 +343,7 @@ class ProductServiceTest {
                 .pollInterval(Duration.ofMillis(500))
                 .untilAsserted(() -> {
                     assertThat(productRepository.findById(productId).orElseThrow().getStockQuantity()).isZero();
-                    assertThat(orderRepository.countByProductId(productId)).isEqualTo(stock);
+                    assertThat(orderRepository.countByProductId(productId)).isEqualTo(initialStock);
                 });
     }
 
