@@ -20,6 +20,7 @@ import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.support.KafkaHeaders;
 import org.springframework.messaging.Message;
 import org.springframework.messaging.support.MessageBuilder;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.test.context.ActiveProfiles;
 
 import java.time.Duration;
@@ -81,38 +82,25 @@ class ProductServiceTest {
 
     // ===== DB 재고를 직접 차감하는 방식 =====
     @Test
-    @DisplayName("동시에 100명이 1개씩 주문해도 재고가 0이 되어야 한다")
-    void decreaseStock_concurrency_issue() throws InterruptedException {
-        // given
-        int threadCount = 100;
+    @DisplayName("버전 검사만 있는 차감: 동시에 차감하면 일부는 버전 충돌로 실패하지만 갱신 손실과 초과 판매는 없다")
+    void decreaseStock_version_conflict_without_lost_update() throws InterruptedException {
+        Long productId = savedProduct.getId();
+        int initialStock = 10;
 
-        // 멀티 스레드 환경을 만들기 위한 스래드 생성
-        ExecutorService executorService = Executors.newFixedThreadPool(32);
+        ConcurrencyResult result = runConcurrently(
+                () -> productService.decreaseStock(productId, 1L), 100);
 
-        // 100개의 요청이 모두 끝날 때까지 메인 스레드가 기다려주기 위한 장치
-        CountDownLatch latch = new CountDownLatch(threadCount);
-
-        // when: 100번의 요청을 동시에 요청한다
-        for (int i = 0; i < threadCount; i++) {
-            executorService.submit(() -> {
-                try {
-                    productService.decreaseStock(savedProduct.getId(), 1L);
-                } finally {
-                    latch.countDown();
-                }
-            });
-        }
-        // 카운트가 0이 될 때까지 대기
-        latch.await();
-
-        // then
-        Product findProduct = productRepository.findById(savedProduct.getId()).orElseThrow();
-
-        // 콘솔에 실제 남은 재고 출력
-        System.out.println("===== 100명 주문 후 남은 실제 재고: " + findProduct.getStockQuantity() + " =====");
-
-        // 정상이라면 100개 중 1씩 100번을 뺐으니 0이 되어야 한다
-        assertThat(findProduct.getStockQuantity()).isEqualTo(0L);
+        Long remainingStock = productRepository.findById(productId).orElseThrow().getStockQuantity();
+        // 갱신 손실이 없다: 성공한 차감만큼 정확히 줄었다
+        assertThat(remainingStock).isEqualTo(initialStock - result.successCount());
+        // 초과 판매가 없다
+        assertThat(result.successCount()).isLessThanOrEqualTo(initialStock);
+        // 실패는 재고 부족 또는 버전 충돌뿐이다
+        assertThat(result.failures())
+                .hasSize(result.failureCount())
+                .allSatisfy(e -> assertThat(e).isInstanceOfAny(
+                        IllegalArgumentException.class,
+                        ObjectOptimisticLockingFailureException.class));
     }
 
     @Test
