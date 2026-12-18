@@ -26,7 +26,7 @@ DB 비관적·낙관적 락과 Redisson 분산 락을 차례로 구현한 뒤, �
 
 - **재고 차감 방식 구현:** DB 락 2종, Redisson 분산 락, Lua Script를 구현하고 각 방식의 대기·재시도 특성을 정리했습니다.
 - **접수와 저장의 분리:** Redis에서 재고를 선점한 뒤 Kafka로 이벤트를 보내고, 바로 접수 응답을 반환합니다.
-- **최종 상태 검증:** 분산 락 주문 경로에서 재고 10개에 작업 100개를 제출하고, DB·Redis 재고 0과 주문 10건을 확인하는 테스트를 작성했습니다.
+- **최종 상태 검증:** 분산 락과 Lua 두 주문 경로에서 각각 재고 10개에 작업 100개를 제출하고, DB·Redis 재고 0과 주문 10건을 확인하는 테스트를 작성했습니다.
 
 ## 핵심 설계 결정
 
@@ -37,7 +37,7 @@ DB 비관적·낙관적 락과 Redisson 분산 락을 차례로 구현한 뒤, �
 | 방식 | 구현 | 특징과 한계 |
 | --- | --- | --- |
 | DB 비관적 락 | `PESSIMISTIC_WRITE` | 같은 상품을 갱신하는 요청이 DB 락을 기다립니다. |
-| DB 낙관적 락 | `@Version`, 충돌 시 50ms 대기 후 재시도 | 충돌이 많아지면 재시도 비용이 발생합니다. 현재 횟수 제한은 없습니다. |
+| DB 낙관적 락 | `@Version`, 충돌 시 50~99ms 무작위 대기 후 재시도 (최대 5번 시도) | 충돌이 몰리면 재시도만큼 SQL이 늘고, 먼저 온 요청이 뒤로 밀릴 수 있습니다. 5번 모두 충돌하면 재시도 초과 예외로 끝냅니다. |
 | Redisson 분산 락 | 상품별 `RLock` | 락 획득·반납과 Redis 재고 연산에 통신과 대기가 필요합니다. |
 | Redis Lua Script | 재고 조회와 조건부 차감을 원자적으로 실행 | 별도의 분산 락 획득·반납 없이 재고를 선점합니다. |
 
@@ -80,7 +80,7 @@ Consumer는 Redis `setIfAbsent`로 `traceId` 기반 멱등 키를 선점하고, 
 
 ### 동시성·비동기 처리 테스트
 
-[ProductServiceTest](src/test/java/com/example/timedeal/domain/product/service/ProductServiceTest.java)의 분산 락 주문 테스트는 재고 10개에 주문 작업 100개를 제출하고, Awaitility로 Consumer 처리가 끝나길 기다린 뒤 **DB 재고 0 · Redis 재고 0 · 주문 10건**을 함께 확인합니다. 비관적·낙관적·분산 락의 재고 차감 테스트도 있습니다.
+[ProductServiceTest](src/test/java/com/example/timedeal/domain/product/service/ProductServiceTest.java)의 분산 락·Lua 주문 테스트는 각각 재고 10개에 주문 작업 100개를 제출하고, Awaitility로 Consumer 처리가 끝나길 기다린 뒤 **DB 재고 0 · Redis 재고 0 · 주문 10건**을 함께 확인합니다. DB 재고를 직접 차감하는 방식(버전 검사만, 비관적 락, 낙관적 락, 분산 락)의 테스트도 있습니다. 모든 동시성 테스트는 성공 수와 함께 실패한 작업의 예외 종류까지 확인합니다.
 
 [GitHub Actions](.github/workflows/ci.yml)는 `main`의 push와 pull request에서 Redis·Kafka 서비스 컨테이너를 띄우고 `./gradlew clean build`로 전체 테스트를 실행합니다.
 
@@ -122,8 +122,8 @@ k6 run -e TARGET=lua -e RATE=500 scripts/k6/scenarios/order-throughput.js
 | 1 | Redis 멱등 키를 DB 저장보다 먼저 선점함 | DB 저장이 실패해 재시도될 때 중복으로 판단되어 처리가 생략되고, 주문이 유실될 수 있음 | 예정 |
 | 2 | Kafka 발행 결과를 확인하지 않음 | Redis 선점 후 발행이 실패하면 재고만 차감되고 주문은 남지 않음 | 예정 |
 | 3 | 멱등 키가 서버가 만든 `traceId` | Kafka 재전달은 막지만, 사용자가 같은 주문을 다시 보내는 경우는 막지 못함 | 예정 |
-| 4 | 락 없는 동시성 테스트가 통과함 | 락이 필요한 문제 상황을 테스트가 재현하지 못함 | 원인 분석 예정 |
-| 5 | Lua 주문 경로의 최종 상태 테스트 없음 | 기본 주문 경로의 정합성이 테스트로 보장되지 않음 | 예정 |
+| 4 | 락 없는 동시성 테스트가 통과함 | 락이 필요한 문제 상황을 테스트가 재현하지 못함 | 완료. 테스트 도우미가 실패를 세지 않았고, 이후 추가된 `@Version`이 충돌을 막고 있었음. 도우미가 예외를 집계하게 하고([커밋](https://github.com/alweiis/time-deal-service/commit/6d5d0f28b7533fad1f14a7b14564390ecf181632)), 버전 충돌과 재고 정합성을 검증하는 테스트로 바꿈([커밋](https://github.com/alweiis/time-deal-service/commit/4f56d55910c95d0f13a72d002da14b14d0cc7032)) |
+| 5 | Lua 주문 경로의 최종 상태 테스트 없음 | 기본 주문 경로의 정합성이 테스트로 보장되지 않음 | 완료. `lua_script_no_oversell`이 DB·Redis 재고와 주문 수를 함께 확인 |
 | 6 | 같은 조건의 성능 수치 없음 | 락 방식 간 차이를 수치로 설명할 수 없음 | 완료 ([기준 측정](docs/performance/baseline.md)) |
 | 7 | H2·단일 Broker·단일 인스턴스에서만 검증 | 실제 DB 락 동작과 다중 인스턴스 환경은 확인하지 않음 | 예정 (MySQL + Testcontainers) |
 
