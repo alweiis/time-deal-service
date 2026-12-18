@@ -122,7 +122,7 @@ k6 run -e TARGET=lua -e RATE=500 scripts/k6/scenarios/order-throughput.js
 | 1 | Redis 멱등 키를 DB 저장보다 먼저 선점함 | DB 저장이 실패해 재시도될 때 중복으로 판단되어 처리가 생략되고, 주문이 유실될 수 있음 | 예정 |
 | 2 | Kafka 발행 결과를 확인하지 않음 | Redis 선점 후 발행이 실패하면 재고만 차감되고 주문은 남지 않음 | 예정 |
 | 3 | 멱등 키가 서버가 만든 `traceId` | Kafka 재전달은 막지만, 사용자가 같은 주문을 다시 보내는 경우는 막지 못함 | 예정 |
-| 4 | 락 없는 동시성 테스트가 통과함 | 락이 필요한 문제 상황을 테스트가 재현하지 못함 | 완료. 테스트 도우미가 실패를 세지 않았고, 이후 추가된 `@Version`이 충돌을 막고 있었음. 도우미가 예외를 집계하게 하고([커밋](https://github.com/alweiis/time-deal-service/commit/6d5d0f28b7533fad1f14a7b14564390ecf181632)), 버전 충돌과 재고 정합성을 검증하는 테스트로 바꿈([커밋](https://github.com/alweiis/time-deal-service/commit/4f56d55910c95d0f13a72d002da14b14d0cc7032)) |
+| 4 | 락 없는 동시성 테스트가 통과함 | 락이 필요한 문제 상황을 테스트가 재현하지 못함 | 완료 ([원인 분석](docs/troubleshooting/lock-free-test-passed.md)). 테스트 도우미가 실패를 세지 않았고, 이후 추가된 `@Version`이 충돌을 막고 있었음. 도우미가 예외를 집계하게 하고([커밋](https://github.com/alweiis/time-deal-service/commit/6d5d0f28b7533fad1f14a7b14564390ecf181632)), 버전 충돌과 재고 정합성을 검증하는 테스트로 바꿈([커밋](https://github.com/alweiis/time-deal-service/commit/4f56d55910c95d0f13a72d002da14b14d0cc7032)) |
 | 5 | Lua 주문 경로의 최종 상태 테스트 없음 | 기본 주문 경로의 정합성이 테스트로 보장되지 않음 | 완료. `lua_script_no_oversell`이 DB·Redis 재고와 주문 수를 함께 확인 |
 | 6 | 같은 조건의 성능 수치 없음 | 락 방식 간 차이를 수치로 설명할 수 없음 | 완료 ([기준 측정](docs/performance/baseline.md)) |
 | 7 | H2·단일 Broker·단일 인스턴스에서만 검증 | 실제 DB 락 동작과 다중 인스턴스 환경은 확인하지 않음 | 예정 (MySQL + Testcontainers) |
