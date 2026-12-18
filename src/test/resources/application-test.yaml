@@ -1,0 +1,11 @@
+logging:
+  level:
+    org.hibernate:
+      SQL: debug
+      orm.jdbc.bind: trace
+
+spring:
+  jpa:
+    properties:
+      hibernate:
+        format_sql: true
