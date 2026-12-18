@@ -119,16 +119,7 @@ class ProductServiceTest {
     void decreaseStock_optimistic_lock() throws InterruptedException {
         Long productId = savedProduct.getId();
 
-        ConcurrencyResult result = runConcurrently(() -> {
-            try {
-                optimisticLockFacade.decreaseStock(productId, 1L);
-            } catch (InterruptedException e) {
-                // Facade가 checked 예외인 InterruptedException을 던지므로 Runnable 안에서 처리한다.
-                // 인터럽트 상태를 복구한 뒤 실패로 센다.
-                Thread.currentThread().interrupt();
-                throw new IllegalStateException(e);
-            }
-        }, 100);
+        ConcurrencyResult result = runConcurrently(() -> optimisticLockFacade.decreaseStock(productId, 1L), 100);
 
         assertDbSoldOutWithoutOversell(productId, result, 10);
     }
