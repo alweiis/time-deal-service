@@ -25,7 +25,7 @@ public class Order {
     private Long quantity;
 
     @CreatedDate
-    private LocalDateTime createAt;
+    private LocalDateTime createdAt;
 
     public Order(Long userId, Long productId, Long quantity) {
         this.userId = userId;
