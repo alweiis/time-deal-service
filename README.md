@@ -38,10 +38,11 @@ DB 비관적·낙관적 락과 Redisson 분산 락을 차례로 구현한 뒤, �
 | --- | --- | --- |
 | DB 비관적 락 | `PESSIMISTIC_WRITE` | 같은 상품을 갱신하는 요청이 DB 락을 기다립니다. |
 | DB 낙관적 락 | `@Version`, 충돌 시 50~99ms 무작위 대기 후 재시도 (최대 5번 시도) | 충돌이 몰리면 재시도만큼 SQL이 늘고, 먼저 온 요청이 뒤로 밀릴 수 있습니다. 5번 모두 충돌하면 재시도 초과 예외로 끝냅니다. |
-| Redisson 분산 락 | 상품별 `RLock` | 락 획득·반납과 Redis 재고 연산에 통신과 대기가 필요합니다. |
+| Redisson 분산 락 | 상품별 `RLock`. 락 안에서는 Redis 재고 차감만 하고, 이벤트 발행은 락을 푼 뒤에 합니다. 점유 시간을 정하지 않고 watchdog이 연장합니다. | 락 획득·반납에 통신과 대기가 필요합니다. 락 안에서 발행까지 하던 구조를 고친 과정은 [분산 락과 트랜잭션의 경계](docs/design/lock-and-transaction-boundary.md)에 정리했습니다. |
 | Redis Lua Script | 재고 조회와 조건부 차감을 원자적으로 실행 | 별도의 분산 락 획득·반납 없이 재고를 선점합니다. |
 
 이 중 **Lua Script를 주문 경로의 기본으로 선택**했습니다. 락을 잡고 놓는 과정 없이 확인과 차감을 한 번에 처리할 수 있기 때문입니다. HTTP 주문 API는 분산 락과 Lua 두 경로를 제공하며, 둘 다 Redis 선점 후 Kafka로 주문 저장을 넘기므로 재고 선점 방식만 바꿔 비교할 수 있는 구조입니다. 같은 조건에서 측정해 보니 두 경로 모두 초과 판매는 없었고, 분산 락 경로는 초당 약 800건에서 포화된 반면 Lua 경로는 초당 1,000건에서도 p95 0.34ms를 유지했습니다. ([기준 측정](docs/performance/baseline.md))
+분산 락 경로의 수치는 락 범위를 줄이기 전에 측정한 값입니다.
 
 재고를 조회한 뒤 따로 차감하면 두 작업 사이에 다른 요청이 끼어들 수 있습니다. Lua Script 안에서 조회와 조건부 차감을 원자적으로 실행해 이 틈을 없앴습니다.
 
@@ -80,7 +81,7 @@ Consumer는 Redis `setIfAbsent`로 `traceId` 기반 멱등 키를 선점하고, 
 
 ### 동시성·비동기 처리 테스트
 
-[ProductServiceTest](src/test/java/com/example/timedeal/domain/product/service/ProductServiceTest.java)의 분산 락·Lua 주문 테스트는 각각 재고 10개에 주문 작업 100개를 제출하고, Awaitility로 Consumer 처리가 끝나길 기다린 뒤 **DB 재고 0 · Redis 재고 0 · 주문 10건**을 함께 확인합니다. DB 재고를 직접 차감하는 방식(버전 검사만, 비관적 락, 낙관적 락, 분산 락)의 테스트도 있습니다. 모든 동시성 테스트는 성공 수와 함께 실패한 작업의 예외 종류까지 확인합니다.
+[ProductServiceTest](src/test/java/com/example/timedeal/domain/product/service/ProductServiceTest.java)의 분산 락·Lua 주문 테스트는 각각 재고 10개에 주문 작업 100개를 제출하고, Awaitility로 Consumer 처리가 끝나길 기다린 뒤 **DB 재고 0 · Redis 재고 0 · 주문 10건**을 함께 확인합니다. DB 재고를 직접 차감하는 방식(버전 검사만, 비관적 락, 낙관적 락, 분산 락)의 테스트도 있습니다. 모든 동시성 테스트는 성공 수와 함께 실패한 작업의 예외 종류까지 확인합니다. [RedissonLockFacadeTest](src/test/java/com/example/timedeal/domain/product/service/RedissonLockFacadeTest.java)는 이벤트 발행이 느려져도 분산 락 주문이 락 대기 시간 초과로 실패하지 않는지 확인합니다.
 
 [GitHub Actions](.github/workflows/ci.yml)는 `main`의 push와 pull request에서 Redis·Kafka 서비스 컨테이너를 띄우고 `./gradlew clean build`로 전체 테스트를 실행합니다.
 
