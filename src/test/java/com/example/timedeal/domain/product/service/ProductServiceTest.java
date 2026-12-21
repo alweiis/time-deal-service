@@ -6,6 +6,7 @@ import com.example.timedeal.domain.order.event.OrderEvent;
 import com.example.timedeal.domain.order.repository.OrderRepository;
 import com.example.timedeal.domain.product.entity.Product;
 import com.example.timedeal.domain.product.repository.ProductRepository;
+import com.example.timedeal.support.ConcurrencyTestSupport.ConcurrencyResult;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -24,22 +25,16 @@ import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.test.context.ActiveProfiles;
 
 import java.time.Duration;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
+import static com.example.timedeal.support.ConcurrencyTestSupport.runConcurrently;
 import static org.assertj.core.api.Assertions.assertThat;
 
 @SpringBootTest
 @ActiveProfiles("test")
 class ProductServiceTest {
+
     @Autowired
     private ProductService productService;
 
@@ -240,47 +235,6 @@ class ProductServiceTest {
         // then: 3번 재시도(2초 간격)와 DLT 이동을 위해 10초 대
         System.out.println("===== DLQ 재처리 및 격리 대기 중 (10초) =====");
         Thread.sleep(10000);
-    }
-
-    // ===== 헬퍼 메서드 =====
-    // 작업을 스레드 32개로 threadCount번 동시에 실행하고, 성공·실패 수와 실패 예외를 모아 돌려준다.
-    // 30초 안에 끝나지 않으면 테스트를 실패시킨다.
-    private ConcurrencyResult runConcurrently(Runnable task, int threadCount) throws InterruptedException {
-        AtomicInteger successCount = new AtomicInteger(0);
-        AtomicInteger failureCount = new AtomicInteger(0);
-        List<Exception> failures = Collections.synchronizedList(new ArrayList<>());
-
-        ExecutorService executorService = Executors.newFixedThreadPool(32);
-        CountDownLatch latch = new CountDownLatch(threadCount);
-        try {
-            for (int i = 0; i < threadCount; i++) {
-                executorService.submit(() -> {
-                    try {
-                        task.run();
-                        successCount.incrementAndGet();
-                    } catch (Exception e) {
-                        failureCount.incrementAndGet();
-                        failures.add(e);
-                    } finally {
-                        latch.countDown();
-                    }
-                });
-            }
-            boolean completed = latch.await(30, TimeUnit.SECONDS);
-            assertThat(completed)
-                    .as("작업 %d건 중 %d건이 30초 안에 끝나지 않았다", threadCount, latch.getCount())
-                    .isTrue();
-        } finally {
-            executorService.shutdown();
-            if (!executorService.awaitTermination(5, TimeUnit.SECONDS)) {
-                executorService.shutdownNow();
-            }
-        }
-        return new ConcurrencyResult(successCount.get(), failureCount.get(), List.copyOf(failures));
-    }
-
-    // 동시 실행이 모두 끝난 뒤의 결과. 실패 목록은 바꿀 수 없다.
-    private record ConcurrencyResult(int successCount, int failureCount, List<Exception> failures) {
     }
 
     // 주문 이벤트마다 고유한 traceId를 넣는다. 없으면 모두 "system"이 되어 Consumer 멱등성 검사에서 첫 건 외에는 Skip된다.

@@ -54,10 +54,11 @@ public class RedissonLockFacade {
     // Redis 카운터(게이트키퍼) 확인 후 Kafka 비동기(Async) 이벤트 발행
     public void decreaseStockAndCreateOrder(Long productId, Long userId, Long quantity) {
         RLock lock = redissonClient.getLock("product_lock:" + productId);
+        long remainStock;
 
         try {
-            // 1. 락 획득 (여러 서버에서 동시에 Redis 재고를 깎는 것을 방지)
-            boolean available = lock.tryLock(10, 1, TimeUnit.SECONDS);
+            // 1. 락 획득 (최대 10초 대기). 점유 시간을 정하지 않아, 락 안의 일이 끝날 때까지 watchdog이 연장한다
+            boolean available = lock.tryLock(10, TimeUnit.SECONDS);
 
             if (!available) {
                 throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
@@ -67,18 +68,13 @@ public class RedissonLockFacade {
             RAtomicLong stockCounter = redissonClient.getAtomicLong("product_stock:" + productId);
 
             // 3. Redis에서 먼저 재고를 깎음 (Atomic 연산)
-            long remainStock = stockCounter.addAndGet(-quantity);
+            remainStock = stockCounter.addAndGet(-quantity);
 
             if (remainStock < 0) {
                 // 재고가 없으면 깎았던 숫자를 다시 복구시키고 종료 (Rollback)
                 stockCounter.addAndGet(quantity);
                 throw new BusinessException(ErrorCode.OUT_OF_STOCK);
             }
-
-            // 4. 재고가 확인된 경우에만 Kafka로 주문 이벤트 발행
-            OrderEvent event = new OrderEvent(userId, productId, quantity);
-            orderEventProducer.sendOrderEvent(event);
-            log.info("[분산락] 주문 이벤트 발행 성공 (남은 Redis 재고: {})", remainStock);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt(); // InterruptedException 복구
             throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
@@ -87,6 +83,11 @@ public class RedissonLockFacade {
                 lock.unlock();
             }
         }
+
+        // 4. 이벤트 발행은 락을 푼 뒤에 한다. 발행이 느려도 다른 주문이 락을 기다리지 않게 하기 위해서다
+        OrderEvent event = new OrderEvent(userId, productId, quantity);
+        orderEventProducer.sendOrderEvent(event);
+        log.info("[분산락] 주문 이벤트 발행 성공 (남은 Redis 재고: {})", remainStock);
     }
 
     public void decreaseStockWithLua(Long productId, Long userId, Long quantity) {
