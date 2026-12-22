@@ -13,6 +13,7 @@ import org.redisson.api.RedissonClient;
 import org.redisson.client.codec.StringCodec;
 import org.springframework.stereotype.Service;
 
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 @Slf4j
@@ -52,7 +53,7 @@ public class RedissonLockFacade {
     }
 
     // Redis 카운터(게이트키퍼) 확인 후 Kafka 비동기(Async) 이벤트 발행
-    public void decreaseStockAndCreateOrder(Long productId, Long userId, Long quantity) {
+    public String decreaseStockAndCreateOrder(Long productId, Long userId, Long quantity) {
         RLock lock = redissonClient.getLock("product_lock:" + productId);
         long remainStock;
 
@@ -85,12 +86,15 @@ public class RedissonLockFacade {
         }
 
         // 4. 이벤트 발행은 락을 푼 뒤에 한다. 발행이 느려도 다른 주문이 락을 기다리지 않게 하기 위해서다
-        OrderEvent event = new OrderEvent(userId, productId, quantity);
+        String orderNumber = UUID.randomUUID().toString();
+        OrderEvent event = new OrderEvent(orderNumber, userId, productId, quantity);
         orderEventProducer.sendOrderEvent(event);
         log.info("[분산락] 주문 이벤트 발행 성공 (남은 Redis 재고: {})", remainStock);
+
+        return orderNumber;
     }
 
-    public void decreaseStockWithLua(Long productId, Long userId, Long quantity) {
+    public String decreaseStockWithLua(Long productId, Long userId, Long quantity) {
         String stockKey = "product_stock:" + productId;
 
         // 1. Lua Script 정의
@@ -116,9 +120,11 @@ public class RedissonLockFacade {
 
         // 3. 반환값 처리 (Object를 Long으로 안전하게 캐스팅)
         Long result = Long.valueOf(evalResult.toString());
+        String orderNumber;
 
         if (result >= 0) {
-            OrderEvent event = new OrderEvent(userId, productId, quantity);
+            orderNumber = UUID.randomUUID().toString();
+            OrderEvent event = new OrderEvent(orderNumber, userId, productId, quantity);
             orderEventProducer.sendOrderEvent(event);
             log.info("[Lua] 주문 이벤트 발행 성공 (남은 재고: {})", result);
         } else if (result == -2) {
@@ -126,5 +132,6 @@ public class RedissonLockFacade {
         } else {
             throw new BusinessException(ErrorCode.PRODUCT_NOT_FOUND);
         }
+        return orderNumber;
     }
 }

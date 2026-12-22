@@ -13,6 +13,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.ActiveProfiles;
 
+import java.util.UUID;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -74,8 +76,8 @@ class ProductStockPreparationTest {
         // given
         Product product = productRepository.saveAndFlush(new Product("타임딜 상품", 10000L, 8L));
         redissonClient.getAtomicLong("product_stock:" + product.getId()).set(7L);
-        orderRepository.save(new Order(1L, product.getId(), 1L));
-        orderRepository.save(new Order(2L, product.getId(), 1L));
+        orderRepository.save(Order.completed(UUID.randomUUID().toString(), 1L, product.getId(), 1L));
+        orderRepository.save(Order.completed(UUID.randomUUID().toString(), 2L, product.getId(), 1L));
 
         // when
         StockStatusResponse status = productService.getStockStatus(product.getId());

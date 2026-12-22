@@ -167,8 +167,8 @@ class ProductServiceTest {
 
         // 멱등성 방어를 확인할 고유한 Trace ID 발급
         String duplicateTraceId = UUID.randomUUID().toString();
-
-        OrderEvent event = new OrderEvent(userId, productId, quantity);
+        String orderNumber = UUID.randomUUID().toString();
+        OrderEvent event = new OrderEvent(orderNumber, userId, productId, quantity);
 
         // 카프카 파티션 순서 보장을 위해 Key(userId) 할당
         Message<OrderEvent> message = MessageBuilder.withPayload(event)

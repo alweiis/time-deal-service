@@ -73,7 +73,7 @@ public class OrderEventConsumer {
 
     private void processOrder(OrderEvent orderEvent) {
         productService.decreaseStock(orderEvent.productId(), orderEvent.quantity());
-        Order order = new Order(orderEvent.userId(), orderEvent.productId(), orderEvent.quantity());
+        Order order = Order.completed(orderEvent.orderNumber(), orderEvent.userId(), orderEvent.productId(), orderEvent.quantity());
         orderRepository.save(order);
     }
 
