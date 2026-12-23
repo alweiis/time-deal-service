@@ -46,4 +46,8 @@ public class Order {
     public static Order completed(String orderNumber, Long userId, Long productId, Long quantity) {
         return new Order(orderNumber, userId, productId, quantity, OrderStatus.COMPLETED);
     }
+
+    public static Order failed(String orderNumber, Long userId, Long productId, Long quantity) {
+        return new Order(orderNumber, userId, productId, quantity, OrderStatus.FAILED);
+    }
 }

@@ -19,6 +19,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Duration;
+import java.util.Optional;
 
 @Slf4j
 @Component
@@ -81,5 +82,13 @@ public class OrderEventConsumer {
     public void handleDlt(OrderEvent orderEvent, @Header(KafkaHeaders.RECEIVED_TOPIC) String topic) {
         log.error("=== [DLQ 발생] 모든 재시도 실패, 메시지 격리 완료 ===");
         log.error("Topic: {}, Data: {}", topic, orderEvent);
+        Optional<Order> optionalOrder = orderRepository.findByOrderNumber(orderEvent.orderNumber());
+        if (optionalOrder.isPresent()) {
+            Order order = optionalOrder.get();
+            log.warn("이미 결과가 저장된 주문이라 FAILED로 기록하지 않음, 주문번호: {}, 기존 주문의 상태: {}", order.getOrderNumber(), order.getStatus());
+            return;
+        }
+        Order failedOrder = Order.failed(orderEvent.orderNumber(), orderEvent.userId(), orderEvent.productId(), orderEvent.quantity());
+        orderRepository.save(failedOrder);
     }
 }
