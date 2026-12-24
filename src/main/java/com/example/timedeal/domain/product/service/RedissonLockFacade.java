@@ -94,7 +94,7 @@ public class RedissonLockFacade {
         // 이벤트 발행은 락을 푼 뒤에 한다. 발행이 느려도 다른 주문이 락을 기다리지 않게 하기 위해서다
         String orderNumber = UUID.randomUUID().toString();
         OrderEvent event = new OrderEvent(orderNumber, userId, productId, quantity);
-        // 발행보다 먼저 기록한다. 응답을 받은 클라이언트가 바로 조회해도 404가 나지 않게 하기 위해서다
+        // 발행보다 먼저 기록한다. 기록에 실패하면 발행하지 않아, 실패로 응답한 주문이 나중에 처리되는 일을 막는다
         orderStatusService.recordPending(orderNumber);
         orderEventProducer.sendOrderEvent(event);
         log.info("[분산락] 주문 이벤트 발행 성공 (남은 Redis 재고: {})", remainStock);
@@ -134,7 +134,7 @@ public class RedissonLockFacade {
         if (result >= 0) {
             orderNumber = UUID.randomUUID().toString();
             OrderEvent event = new OrderEvent(orderNumber, userId, productId, quantity);
-            // 발행보다 먼저 기록한다. 응답을 받은 클라이언트가 바로 조회해도 404가 나지 않게 하기 위해서다
+            // 발행보다 먼저 기록한다. 기록에 실패하면 발행하지 않아, 실패로 응답한 주문이 나중에 처리되는 일을 막는다
             orderStatusService.recordPending(orderNumber);
             orderEventProducer.sendOrderEvent(event);
             log.info("[Lua] 주문 이벤트 발행 성공 (남은 재고: {})", result);
