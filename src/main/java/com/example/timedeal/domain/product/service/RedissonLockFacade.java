@@ -27,13 +27,15 @@ public class RedissonLockFacade {
     private final OrderEventProducer orderEventProducer;
     private final OrderStatusService orderStatusService;
 
-    // Redis 분산 락 획득 후 DB에 직접 동기(Sync) 업데이트
+    /**
+     * 분산 락을 잡고 DB 재고를 직접 차감한다.
+     * 주문 API에서는 쓰지 않고, 동시성 제어 방식을 비교하는 테스트에서 사용한다
+     */
     public void decreaseStock(Long productId, Long quantity) {
-        // 1. Redis에서 락 객체 가져오기
         RLock lock = redissonClient.getLock("product_lock:" + productId);
 
         try {
-            // 2. 락 획득 시도 (최대 10초 대기, 락 획득 후 1초 지나면 자동 해제)
+            // 최대 10초 기다리고, 락을 얻은 뒤 1초가 지나면 자동으로 풀린다
             boolean available = lock.tryLock(10, 1, TimeUnit.SECONDS);
 
             if (!available) {
@@ -41,45 +43,47 @@ public class RedissonLockFacade {
                 return;
             }
 
-            // 3. 락 획득에 성공했다면, 실제 트랜잭션이 걸린 비즈니스 로직 호출
+            // 이 호출이 끝나면 커밋까지 끝난 상태다. 그래서 정상적인 경우 락은 커밋 뒤에 풀린다
             productService.decreaseStock(productId, quantity);
         } catch (InterruptedException e) {
-            Thread.currentThread().interrupt(); // InterruptedException 복구
+            // 호출한 쪽이 알 수 있게 인터럽트 상태를 되살린다
+            Thread.currentThread().interrupt();
             throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
         } finally {
-            // 4. 로직이 다 끝났거나 예외가 발생해도 반드시 락을 해제
+            // 점유 시간이 지나 이미 풀렸을 수 있어, 아직 내가 가진 락일 때만 푼다
             if (lock.isLocked() && lock.isHeldByCurrentThread()) {
                 lock.unlock();
             }
         }
     }
 
-    // Redis 카운터(게이트키퍼) 확인 후 Kafka 비동기(Async) 이벤트 발행
+    /**
+     * 분산 락을 잡고 Redis 재고를 차감한 뒤 주문 이벤트를 발행한다. 발급한 주문 번호를 돌려준다
+     */
     public String decreaseStockAndCreateOrder(Long productId, Long userId, Long quantity) {
         RLock lock = redissonClient.getLock("product_lock:" + productId);
         long remainStock;
 
         try {
-            // 1. 락 획득 (최대 10초 대기). 점유 시간을 정하지 않아, 락 안의 일이 끝날 때까지 watchdog이 연장한다
+            // 최대 10초 기다린다. 점유 시간을 정하지 않아, 락 안의 일이 끝날 때까지 watchdog이 연장한다
             boolean available = lock.tryLock(10, TimeUnit.SECONDS);
 
             if (!available) {
                 throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
             }
 
-            // 2. Redis에 저장된 재고 수량을 가져옴 (미리 저장되어 있다고 가정)
             RAtomicLong stockCounter = redissonClient.getAtomicLong("product_stock:" + productId);
-
-            // 3. Redis에서 먼저 재고를 깎음 (Atomic 연산)
+            // 재고 키가 없으면 0으로 보아 품절로 처리된다
             remainStock = stockCounter.addAndGet(-quantity);
 
             if (remainStock < 0) {
-                // 재고가 없으면 깎았던 숫자를 다시 복구시키고 종료 (Rollback)
+                // 재고가 부족하면 차감한 수량을 되돌린다
                 stockCounter.addAndGet(quantity);
                 throw new BusinessException(ErrorCode.OUT_OF_STOCK);
             }
         } catch (InterruptedException e) {
-            Thread.currentThread().interrupt(); // InterruptedException 복구
+            // 호출한 쪽이 알 수 있게 인터럽트 상태를 되살린다
+            Thread.currentThread().interrupt();
             throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
         } finally {
             if (lock.isLocked() && lock.isHeldByCurrentThread()) {
@@ -87,7 +91,7 @@ public class RedissonLockFacade {
             }
         }
 
-        // 4. 이벤트 발행은 락을 푼 뒤에 한다. 발행이 느려도 다른 주문이 락을 기다리지 않게 하기 위해서다
+        // 이벤트 발행은 락을 푼 뒤에 한다. 발행이 느려도 다른 주문이 락을 기다리지 않게 하기 위해서다
         String orderNumber = UUID.randomUUID().toString();
         OrderEvent event = new OrderEvent(orderNumber, userId, productId, quantity);
         // 발행보다 먼저 기록한다. 응답을 받은 클라이언트가 바로 조회해도 404가 나지 않게 하기 위해서다
@@ -98,10 +102,13 @@ public class RedissonLockFacade {
         return orderNumber;
     }
 
+    /**
+     * 재고 확인과 차감을 Lua 스크립트로 한 번에 실행해, 락 없이 초과 판매를 막는다. 발급한 주문 번호를 돌려준다
+     */
     public String decreaseStockWithLua(Long productId, Long userId, Long quantity) {
         String stockKey = "product_stock:" + productId;
 
-        // 1. Lua Script 정의
+        // 0 이상: 차감 후 남은 재고, -1: 재고 키 없음, -2: 재고 부족
         String script =
             """
             local stock = redis.call('get', KEYS[1])
@@ -113,16 +120,14 @@ public class RedissonLockFacade {
             end
             """;
 
-        // 2. 스크립트 실행
-        // 핵심 포인트: StringCodec.INSTANCE를 주입하고, quantity도 String으로 변환해서 전달
+        // 기본 코덱은 값을 이진 형식으로 바꿔 Lua의 tonumber가 읽지 못한다. 그래서 문자열 그대로 보낸다
         Object evalResult = redissonClient.getScript(StringCodec.INSTANCE)
                 .eval(RScript.Mode.READ_WRITE,
                         script,
-                        RScript.ReturnType.VALUE, // INTEGER 대신 VALUE 사용
+                        RScript.ReturnType.VALUE,
                         java.util.Collections.singletonList(stockKey),
-                        quantity.toString()); // Long을 순수 String으로 전달
+                        quantity.toString());
 
-        // 3. 반환값 처리 (Object를 Long으로 안전하게 캐스팅)
         Long result = Long.valueOf(evalResult.toString());
         String orderNumber;
 
