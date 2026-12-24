@@ -18,15 +18,19 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(BusinessException.class)
     protected ResponseEntity<ApiResponse<Void>> handleBusinessException(BusinessException e) {
-        log.error("BusinessException:{}", e.getErrorCode().getMessage());
         ErrorCode errorCode = e.getErrorCode();
+        if (errorCode.getStatus().is5xxServerError()) {
+            log.error("BusinessException: {}", errorCode.getMessage(), e);
+        } else {
+            log.warn("BusinessException: {}", errorCode.getMessage());
+        }
 
         return toResponse(errorCode, errorCode.getMessage());
     }
 
     @ExceptionHandler(Exception.class)
     protected ResponseEntity<ApiResponse<Void>> handleException(Exception e) {
-        log.error("Exception:{}", e.getMessage());
+        log.error("Exception:{}", e.getMessage(), e);
 
         return toResponse(ErrorCode.INTERNAL_SERVER_ERROR, ErrorCode.INTERNAL_SERVER_ERROR.getMessage());
     }
@@ -35,7 +39,7 @@ public class GlobalExceptionHandler {
     protected ResponseEntity<ApiResponse<Void>> handleValidationException(MethodArgumentNotValidException e) {
         FieldError fieldError = e.getBindingResult().getFieldError();
         String errorMessage = fieldError != null ? fieldError.getDefaultMessage() : ErrorCode.INVALID_INPUT_VALUE.getMessage();
-        log.error("Validation Exception: {}", errorMessage);
+        log.warn("Validation Exception: {}", errorMessage);
 
         return toResponse(ErrorCode.INVALID_INPUT_VALUE, errorMessage);
     }

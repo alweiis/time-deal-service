@@ -104,7 +104,7 @@ class ProductServiceTest {
         assertThat(result.failures())
                 .hasSize(result.failureCount())
                 .allSatisfy(e -> assertThat(e).isInstanceOfAny(
-                        IllegalArgumentException.class,
+                        BusinessException.class,
                         ObjectOptimisticLockingFailureException.class));
     }
 
@@ -308,7 +308,7 @@ class ProductServiceTest {
         assertThat(result.failures())
                 .hasSize(result.failureCount())
                 .allSatisfy(e -> assertThat(e)
-                        .isInstanceOf(IllegalArgumentException.class)
+                        .isInstanceOf(BusinessException.class)
                         .hasMessage("재고가 부족합니다."));
         assertThat(productRepository.findById(productId).orElseThrow().getStockQuantity()).isZero();
     }

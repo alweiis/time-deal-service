@@ -48,7 +48,7 @@ public class RedissonLockFacade {
         } catch (InterruptedException e) {
             // 호출한 쪽이 알 수 있게 인터럽트 상태를 되살린다
             Thread.currentThread().interrupt();
-            throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
+            throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR, e);
         } finally {
             // 점유 시간이 지나 이미 풀렸을 수 있어, 아직 내가 가진 락일 때만 푼다
             if (lock.isLocked() && lock.isHeldByCurrentThread()) {
@@ -84,7 +84,7 @@ public class RedissonLockFacade {
         } catch (InterruptedException e) {
             // 호출한 쪽이 알 수 있게 인터럽트 상태를 되살린다
             Thread.currentThread().interrupt();
-            throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
+            throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR, e);
         } finally {
             if (lock.isLocked() && lock.isHeldByCurrentThread()) {
                 lock.unlock();
