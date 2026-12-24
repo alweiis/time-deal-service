@@ -25,7 +25,7 @@
 DB 비관적·낙관적 락과 Redisson 분산 락을 차례로 구현한 뒤, 재고 확인과 차감을 Lua Script 하나로 묶는 방식으로 옮겼습니다. 가장 신경 쓴 부분은 **접수 응답과 저장 완료를 구분하는 것**이었습니다. 응답이 빨라도 저장에 실패하면 재고와 주문이 어긋나기 때문에, 비동기 처리가 끝난 뒤 재고와 주문 수를 함께 확인하는 테스트를 작성했습니다.
 
 - **재고 차감 방식 구현:** DB 락 2종, Redisson 분산 락, Lua Script를 구현하고 각 방식의 대기·재시도 특성을 정리했습니다.
-- **접수와 저장의 분리:** Redis에서 재고를 선점한 뒤 Kafka로 이벤트를 보내고, 바로 접수 응답을 반환합니다.
+- **접수와 저장의 분리:** Redis에서 재고를 선점한 뒤 Kafka로 이벤트를 보내고, 바로 접수 응답(202)과 주문 번호를 반환합니다. 처리 결과는 주문 번호로 조회합니다.
 - **최종 상태 검증:** 분산 락과 Lua 두 주문 경로에서 각각 재고 10개에 작업 100개를 제출하고, DB·Redis 재고 0과 주문 10건을 확인하는 테스트를 작성했습니다.
 
 ## 핵심 설계 결정
@@ -42,7 +42,7 @@ DB 비관적·낙관적 락과 Redisson 분산 락을 차례로 구현한 뒤, �
 | Redis Lua Script | 재고 조회와 조건부 차감을 원자적으로 실행 | 별도의 분산 락 획득·반납 없이 재고를 선점합니다. |
 
 이 중 **Lua Script를 주문 경로의 기본으로 선택**했습니다. 락을 잡고 놓는 과정 없이 확인과 차감을 한 번에 처리할 수 있기 때문입니다. HTTP 주문 API는 분산 락과 Lua 두 경로를 제공하며, 둘 다 Redis 선점 후 Kafka로 주문 저장을 넘기므로 재고 선점 방식만 바꿔 비교할 수 있는 구조입니다. 같은 조건에서 측정해 보니 두 경로 모두 초과 판매는 없었고, 분산 락 경로는 초당 약 800건에서 포화된 반면 Lua 경로는 초당 1,000건에서도 p95 0.34ms를 유지했습니다. ([기준 측정](docs/performance/baseline.md))
-분산 락 경로의 수치는 락 범위를 줄이기 전에 측정한 값입니다.
+두 경로 모두 접수 상태를 Redis에 기록하는 기능을 넣기 전의 수치이고, 분산 락 경로는 락 범위를 줄이기 전에 측정한 값입니다.
 
 재고를 조회한 뒤 따로 차감하면 두 작업 사이에 다른 요청이 끼어들 수 있습니다. Lua Script 안에서 조회와 조건부 차감을 원자적으로 실행해 이 틈을 없앴습니다.
 
@@ -63,13 +63,17 @@ end
 
 ### 2. 접수와 저장의 분리: Kafka Consumer로 주문 저장
 
-Redis 재고는 새 주문을 받을 수 있는 수량이고, DB 재고는 저장된 주문을 반영한 수량입니다. 응답을 빠르게 하려고 DB 저장을 Consumer로 넘겼기 때문에, 비동기 처리 중에는 두 값이 잠시 다를 수 있습니다. 현재 `200 OK`는 주문 접수 응답이며, Kafka Broker의 저장 확인이나 DB 저장 완료까지 뜻하지는 않습니다.
+Redis 재고는 새 주문을 받을 수 있는 수량이고, DB 재고는 저장된 주문을 반영한 수량입니다. 응답을 빠르게 하려고 DB 저장을 Consumer로 넘겼기 때문에, 비동기 처리 중에는 두 값이 잠시 다를 수 있습니다. 그래서 주문 API는 `202 Accepted`와 주문 번호를 응답합니다. 요청을 접수했다는 뜻이며, Kafka Broker의 저장 확인이나 DB 저장 완료까지 뜻하지는 않습니다.
+
+처리 결과는 `GET /api/v1/orders/{orderNumber}`로 확인합니다. 접수할 때 Redis에 `PENDING`을 기록하고, Consumer 쪽에서 최종 결과를 DB에 `COMPLETED` 또는 `FAILED`로 저장합니다. 처리가 끝나도 Redis에는 `PENDING`이 남아 있으므로, 조회할 때는 최종 결과가 있는 DB를 먼저 봅니다. 접수할 때 DB에 `PENDING` 주문을 저장하는 방법도 있었지만, 주문 요청마다 DB 쓰기가 생겨 저장을 분리한 이점이 줄어들기 때문에 택하지 않았습니다.
+
+구현: [OrderStatusService](src/main/java/com/example/timedeal/domain/order/service/OrderStatusService.java), [OrderController](src/main/java/com/example/timedeal/domain/order/controller/OrderController.java)
 
 ### 3. 중복 이벤트 방어와 재시도
 
 Consumer는 Redis `setIfAbsent`로 `traceId` 기반 멱등 키를 선점하고, 키가 있으면 중복 이벤트로 판단해 건너뜁니다. 선점에 성공하면 DB 재고 차감과 주문 저장을 하나의 DB 트랜잭션으로 처리합니다.
 
-재시도 대상 예외에는 2초 고정 백오프를 적용하고, 최초 처리를 포함해 총 3회 실패하면 DLT로 격리합니다.
+재시도 대상 예외에는 2초 고정 백오프를 적용하고, 최초 처리를 포함해 총 3회 실패하면 DLT로 격리한 뒤 주문을 `FAILED`로 저장합니다.
 
 구현: [OrderEventProducer](src/main/java/com/example/timedeal/domain/order/producer/OrderEventProducer.java), [OrderEventConsumer](src/main/java/com/example/timedeal/domain/order/consumer/OrderEventConsumer.java)
 
@@ -81,7 +85,7 @@ Consumer는 Redis `setIfAbsent`로 `traceId` 기반 멱등 키를 선점하고, 
 
 ### 동시성·비동기 처리 테스트
 
-[ProductServiceTest](src/test/java/com/example/timedeal/domain/product/service/ProductServiceTest.java)의 분산 락·Lua 주문 테스트는 각각 재고 10개에 주문 작업 100개를 제출하고, Awaitility로 Consumer 처리가 끝나길 기다린 뒤 **DB 재고 0 · Redis 재고 0 · 주문 10건**을 함께 확인합니다. DB 재고를 직접 차감하는 방식(버전 검사만, 비관적 락, 낙관적 락, 분산 락)의 테스트도 있습니다. 모든 동시성 테스트는 성공 수와 함께 실패한 작업의 예외 종류까지 확인합니다. [RedissonLockFacadeTest](src/test/java/com/example/timedeal/domain/product/service/RedissonLockFacadeTest.java)는 이벤트 발행이 느려져도 분산 락 주문이 락 대기 시간 초과로 실패하지 않는지 확인합니다.
+[ProductServiceTest](src/test/java/com/example/timedeal/domain/product/service/ProductServiceTest.java)의 분산 락·Lua 주문 테스트는 각각 재고 10개에 주문 작업 100개를 제출하고, Awaitility로 Consumer 처리가 끝나길 기다린 뒤 **DB 재고 0 · Redis 재고 0 · 주문 10건**을 함께 확인합니다. DB 재고를 직접 차감하는 방식(버전 검사만, 비관적 락, 낙관적 락, 분산 락)의 테스트도 있습니다. 모든 동시성 테스트는 성공 수와 함께 실패한 작업의 예외 종류까지 확인합니다. 접수한 주문이 `COMPLETED`로 조회되는지, 재시도를 모두 실패한 주문이 `FAILED`로 저장되는지도 같은 클래스에서 확인합니다. [RedissonLockFacadeTest](src/test/java/com/example/timedeal/domain/product/service/RedissonLockFacadeTest.java)는 이벤트 발행이 느려져도 분산 락 주문이 락 대기 시간 초과로 실패하지 않는지 확인합니다.
 
 [GitHub Actions](.github/workflows/ci.yml)는 `main`의 push와 pull request에서 Redis·Kafka 서비스 컨테이너를 띄우고 `./gradlew clean build`로 전체 테스트를 실행합니다.
 
@@ -100,7 +104,7 @@ k6 시나리오는 측정 목적별로 나눴고, 재고 선점 방식은 실행
 |---|---|
 | [`order-contention.js`](scripts/k6/scenarios/order-contention.js) | 재고 100에 주문 1,000건을 동시에 보낸 뒤, 접수 수와 Redis·DB 재고, 저장된 주문 수가 맞는지 자동 판정합니다 |
 | [`order-throughput.js`](scripts/k6/scenarios/order-throughput.js) | 초당 요청 수를 고정하고(`-e RATE=`), 워밍업 뒤 60초 동안 주문 접수의 응답 시간과 누락된 요청을 잽니다 |
-| [`final-stress-test.js`](scripts/k6/scenarios/final-stress-test.js) | Lua 주문 API에 30초 동안 최대 100 VU까지 부하를 올렸다가 줄입니다. 성공 기준은 접수 응답(200)뿐이라 정합성은 확인하지 않습니다 |
+| [`final-stress-test.js`](scripts/k6/scenarios/final-stress-test.js) | Lua 주문 API에 30초 동안 최대 100 VU까지 부하를 올렸다가 줄입니다. 성공 기준은 접수 응답(202)뿐이라 정합성은 확인하지 않습니다 |
 
 <details>
 <summary>부하 테스트 실행</summary>
@@ -120,13 +124,14 @@ k6 run -e TARGET=lua -e RATE=500 scripts/k6/scenarios/order-throughput.js
 
 | # | 한계 | 영향 | 상태 |
 | --- | --- | --- | --- |
-| 1 | Redis 멱등 키를 DB 저장보다 먼저 선점함 | DB 저장이 실패해 재시도될 때 중복으로 판단되어 처리가 생략되고, 주문이 유실될 수 있음 | 예정 |
-| 2 | Kafka 발행 결과를 확인하지 않음 | Redis 선점 후 발행이 실패하면 재고만 차감되고 주문은 남지 않음 | 예정 |
+| 1 | Redis 멱등 키를 DB 저장보다 먼저 선점함 | DB 저장이 실패해 재시도될 때 중복으로 판단되어 처리가 생략되고, 주문이 유실될 수 있음. 이때 주문 상태는 `PENDING`에 머묾 | 예정 |
+| 2 | Kafka 발행 결과를 확인하지 않음 | Redis 선점 후 발행이 실패하면 재고만 차감되고 주문은 남지 않음. 이때 주문 상태는 `PENDING`에 머묾 | 예정 |
 | 3 | 멱등 키가 서버가 만든 `traceId` | Kafka 재전달은 막지만, 사용자가 같은 주문을 다시 보내는 경우는 막지 못함 | 예정 |
 | 4 | 락 없는 동시성 테스트가 통과함 | 락이 필요한 문제 상황을 테스트가 재현하지 못함 | 완료 ([원인 분석](docs/troubleshooting/lock-free-test-passed.md)). 테스트 도우미가 실패를 세지 않았고, 이후 추가된 `@Version`이 충돌을 막고 있었음. 도우미가 예외를 집계하게 하고([커밋](https://github.com/alweiis/time-deal-service/commit/6d5d0f28b7533fad1f14a7b14564390ecf181632)), 버전 충돌과 재고 정합성을 검증하는 테스트로 바꿈([커밋](https://github.com/alweiis/time-deal-service/commit/4f56d55910c95d0f13a72d002da14b14d0cc7032)) |
 | 5 | Lua 주문 경로의 최종 상태 테스트 없음 | 기본 주문 경로의 정합성이 테스트로 보장되지 않음 | 완료. `lua_script_no_oversell`이 DB·Redis 재고와 주문 수를 함께 확인 |
 | 6 | 같은 조건의 성능 수치 없음 | 락 방식 간 차이를 수치로 설명할 수 없음 | 완료 ([기준 측정](docs/performance/baseline.md)) |
 | 7 | H2·단일 Broker·단일 인스턴스에서만 검증 | 실제 DB 락 동작과 다중 인스턴스 환경은 확인하지 않음 | 예정 (MySQL + Testcontainers) |
+| 8 | `FAILED`가 된 주문의 Redis 재고를 되돌리지 않음 | DB에는 재고가 남았는데 Redis에서 먼저 품절되어, 실제보다 덜 팔릴 수 있음 | 예정 |
 
 ### 시행착오와 배운 점
 
@@ -149,28 +154,38 @@ sequenceDiagram
     Client->>API: 주문 요청
     API->>Redis: Lua로 재고 확인과 차감
     Redis-->>API: 차감 후 남은 재고
+    API->>Redis: 주문 번호로 PENDING 기록
     API->>Kafka: 주문 이벤트 send 호출
 
     par 주문 접수 응답
-        API-->>Client: 200 OK, 전송 완료 결과 미대기
+        API-->>Client: 202 Accepted와 주문 번호, 전송 완료 결과 미대기
     and 비동기 주문 저장
         Kafka->>Consumer: 이벤트 전달
         Consumer->>Redis: traceId 멱등 키 선점
         Redis-->>Consumer: 멱등 키 선점 성공
-        Consumer->>DB: 트랜잭션 안에서 재고 차감과 주문 저장
+        Consumer->>DB: 트랜잭션 안에서 재고 차감과 주문 저장 (COMPLETED)
         DB-->>Consumer: Commit
+    end
+
+    Client->>API: 주문 번호로 상태 조회
+    API->>DB: 최종 결과 조회
+    alt DB에 결과가 있음
+        API-->>Client: COMPLETED 또는 FAILED
+    else 아직 결과가 없음
+        API->>Redis: 접수 기록 확인
+        API-->>Client: PENDING, 접수 기록도 없으면 404
     end
 ```
 
-Lua 주문 경로의 정상 처리 흐름입니다. HTTP 응답과 Consumer 처리는 독립적으로 진행합니다.
+Lua 주문 경로의 정상 처리와 상태 조회 흐름입니다. HTTP 응답과 Consumer 처리는 독립적으로 진행합니다. 처리에 실패해 재시도까지 모두 실패하면 이벤트를 DLT로 보내고 주문을 `FAILED`로 저장합니다.
 
 ### 기술 스택
 
 | 구분 | 기술 | 사용 목적 |
 | --- | --- | --- |
-| 애플리케이션 | Java 17, Spring Boot 3.5 | 주문 접수 API와 요청 값 검증 |
+| 애플리케이션 | Java 17, Spring Boot 3.5 | 주문 접수·상태 조회 API와 요청 값 검증 |
 | 데이터 | Spring Data JPA, H2 | 상품·주문 저장, DB 락 비교. H2는 별도 설치 없이 로컬에서 바로 실행하는 인메모리 DB |
-| 재고·락 | Redis, Redisson, Lua Script | 재고 선점(Lua), 분산 락(Redisson), 이벤트 중복 확인 키 저장 |
+| 재고·락 | Redis, Redisson, Lua Script | 재고 선점(Lua), 분산 락(Redisson), 접수 상태와 이벤트 중복 확인 키 저장 |
 | 메시징 | Apache Kafka, Spring Kafka | 주문 이벤트 전달, 재시도·DLT 처리 |
 | 관측 | MDC, Actuator, Micrometer, Prometheus, Grafana | `traceId`로 로그 연결, 요청률·지연·JVM 상태 확인 |
 | 테스트·빌드 | JUnit 5, AssertJ, Awaitility, k6, Gradle, GitHub Actions | 동시성·비동기 결과 검증, 부하 테스트, 빌드와 CI |
@@ -188,7 +203,7 @@ docker compose ps
 ./gradlew bootRun
 ```
 
-상품이 없는 새 DB에서 첫 상품을 만들고 주문을 접수하는 예시입니다.
+상품이 없는 새 DB에서 첫 상품을 만들고, 주문을 접수한 뒤 결과를 조회하는 예시입니다. `{orderNumber}`에는 주문 응답으로 받은 주문 번호를 넣습니다.
 
 ```bash
 curl -X POST \
@@ -197,6 +212,8 @@ curl -X POST \
 curl -X POST "http://localhost:8080/api/v1/orders/lua/1" \
   -H "Content-Type: application/json" \
   -d '{"userId":100,"quantity":1}'
+
+curl "http://localhost:8080/api/v1/orders/{orderNumber}"
 ```
 
 준비 API는 기존 상품이 있으면 DB 재고와 Redis 재고를 요청한 값으로 다시 설정합니다. 신규 상품의 ID는 DB가 자동 생성하므로, 로그에서 실제 ID를 확인해 주문 URL에 사용합니다. 주문 처리 중에는 재고를 덮어쓰지 않도록 준비 API를 호출하지 않습니다.
@@ -205,6 +222,7 @@ curl -X POST "http://localhost:8080/api/v1/orders/lua/1" \
 | --- | --- |
 | `POST /api/v1/orders/lua/{productId}` | Lua 기반 주문 접수 |
 | `POST /api/v1/orders/{productId}` | 분산 락 기반 주문 접수 |
+| `GET /api/v1/orders/{orderNumber}` | 주문 상태 조회 (`PENDING`, `COMPLETED`, `FAILED`) |
 | `POST /api/v1/admin/products/prepare` | 테스트 상품 생성·재고 재설정 |
 | `GET /api/v1/admin/products/{productId}/stock-status` | DB 재고, Redis 재고, 주문 수 조회 (부하 테스트 정합성 확인용) |
 | `GET /actuator/health` | 상태 확인 |
@@ -213,23 +231,47 @@ curl -X POST "http://localhost:8080/api/v1/orders/lua/1" \
 주문 요청의 `userId`는 필수이며 `quantity`는 1 이상이어야 합니다.
 
 <details>
-<summary>주문 응답 예시와 주요 오류</summary>
+<summary>응답 예시와 주요 오류</summary>
+
+주문 접수 (`202 Accepted`)
 
 ```json
 {
-  "timestamp": "2026-10-18T15:30:00.123",
+  "timestamp": "2026-12-24T17:00:00.123",
   "traceId": "9d782d14-f73d-480c-b756-20e8d4fd8d12",
   "code": "SUCCESS",
+  "message": "요청이 접수되었습니다",
+  "data": {
+    "orderNumber": "3f0c1f5e-6c0b-4a57-9a55-0f6f7d1b2c84"
+  }
+}
+```
+
+상태 조회 (`200 OK`). `PENDING`이면 `quantity`와 `createdAt`은 `null`이고, `createdAt`은 접수 시각이 아니라 주문이 저장된 시각입니다.
+
+```json
+{
+  "timestamp": "2026-12-24T17:00:02.456",
+  "traceId": "b1a7c0de-2f7b-4a35-8f0e-5d1f3f6f9a10",
+  "code": "SUCCESS",
   "message": "요청이 성공적으로 처리되었습니다",
-  "data": "주문 요청이 성공적으로 접수되었습니다. (Lua Script)"
+  "data": {
+    "orderNumber": "3f0c1f5e-6c0b-4a57-9a55-0f6f7d1b2c84",
+    "status": "COMPLETED",
+    "quantity": 1,
+    "createdAt": "2026-12-24T17:00:00.234"
+  }
 }
 ```
 
 | 상황 | HTTP 상태·에러 코드 |
 | --- | --- |
-| DTO 검증 실패 | `400 COMMON_001` |
+| 요청 값 검증 실패, 본문 누락, 잘못된 JSON, 숫자가 아닌 상품 ID | `400 COMMON_001` |
 | 재고 부족 | `400 STOCK_001` |
 | Lua API의 재고 키 없음 | `404 PRODUCT_001` |
+| 없는 주문 번호 조회 | `404 ORDER_001` |
+| 없는 주소 | `404 COMMON_404` |
+| 지원하지 않는 HTTP 메서드 | `405 COMMON_405` |
 | 분산 락 획득 실패 | `500 COMMON_500` |
 
 테스트 준비 API는 공통 JSON 응답 대신 완료 문자열을 반환합니다.
@@ -260,20 +302,23 @@ erDiagram
     }
     ORDERS {
         BIGINT id PK
+        VARCHAR order_number UK
         BIGINT user_id
         BIGINT product_id
         BIGINT quantity
-        TIMESTAMP create_at
+        ENUM status
+        TIMESTAMP created_at
     }
     PRODUCT ||--o{ ORDERS : "product_id 논리적 참조"
 ```
 
-상품은 재고와 낙관적 락용 `version`을, 주문은 사용자·상품 ID, 수량과 생성 시각을 저장합니다. 두 엔티티는 상품 ID로 논리적으로만 연결했고, DB 외래 키나 JPA 연관관계는 선언하지 않았습니다. 엔티티는 [Product](src/main/java/com/example/timedeal/domain/product/entity/Product.java), [Order](src/main/java/com/example/timedeal/domain/order/entity/Order.java)에 있습니다.
+상품은 재고와 낙관적 락용 `version`을, 주문은 주문 번호, 사용자·상품 ID, 수량, 처리 결과(`COMPLETED`, `FAILED`)와 생성 시각을 저장합니다. 주문 번호에는 unique 제약을 걸어 같은 주문 번호가 두 번 저장되지 않게 했습니다. 두 엔티티는 상품 ID로 논리적으로만 연결했고, DB 외래 키나 JPA 연관관계는 선언하지 않았습니다. 엔티티는 [Product](src/main/java/com/example/timedeal/domain/product/entity/Product.java), [Order](src/main/java/com/example/timedeal/domain/order/entity/Order.java)에 있습니다.
 
-Redis에는 세 종류의 키를 사용합니다.
+Redis에는 네 종류의 키를 사용합니다.
 
 | Redis 키 | 용도 |
 | --- | --- |
 | `product_stock:{productId}` | 주문 접수 단계의 가용 재고 |
 | `product_lock:{productId}` | 분산 락 방식의 상품별 락 |
+| `order:status:{orderNumber}` | 접수한 주문의 `PENDING` 기록 (1일 뒤 만료) |
 | `idempotency:order:{traceId}` | Consumer의 이벤트 중복 확인 |
