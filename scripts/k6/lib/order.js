@@ -3,7 +3,7 @@ import { Counter } from 'k6/metrics';
 import { BASE_URL, ORDER_PATH } from './config.js';
 
 // 품절(400)은 정상 응답이다. 진짜 오류만 http_req_failed에 잡히게 한다.
-http.setResponseCallback(http.expectedStatuses(200, 400));
+http.setResponseCallback(http.expectedStatuses(200, 202, 400));
 
 export const orderAccepted = new Counter('order_accepted');
 export const orderSoldOut = new Counter('order_sold_out');
@@ -46,7 +46,7 @@ export function placeOrder(productId, userId) {
     { headers: JSON_HEADERS, tags: { name: 'PlaceOrder' } },
   );
 
-  if (res.status === 200) {
+  if (res.status === 202) {
     orderAccepted.add(1);
   } else if (res.status === 400 && errorCode(res) === 'STOCK_001') {
     orderSoldOut.add(1);

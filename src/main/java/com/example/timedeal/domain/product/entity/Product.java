@@ -1,5 +1,7 @@
 package com.example.timedeal.domain.product.entity;
 
+import com.example.timedeal.common.exception.BusinessException;
+import com.example.timedeal.common.exception.ErrorCode;
 import jakarta.persistence.*;
 import lombok.AccessLevel;
 import lombok.Getter;
@@ -35,7 +37,7 @@ public class Product {
 
     public void decreaseStock(Long quantity) {
         if (this.stockQuantity  - quantity < 0) {
-            throw new IllegalArgumentException("재고가 부족합니다.");
+            throw new BusinessException(ErrorCode.OUT_OF_STOCK);
         }
         this.stockQuantity -= quantity;
     }

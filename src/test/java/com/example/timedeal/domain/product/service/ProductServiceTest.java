@@ -2,8 +2,12 @@ package com.example.timedeal.domain.product.service;
 
 import com.example.timedeal.common.exception.BusinessException;
 import com.example.timedeal.common.exception.ErrorCode;
+import com.example.timedeal.domain.order.consumer.OrderEventConsumer;
+import com.example.timedeal.domain.order.entity.Order;
+import com.example.timedeal.domain.order.entity.OrderStatus;
 import com.example.timedeal.domain.order.event.OrderEvent;
 import com.example.timedeal.domain.order.repository.OrderRepository;
+import com.example.timedeal.domain.order.service.OrderStatusService;
 import com.example.timedeal.domain.product.entity.Product;
 import com.example.timedeal.domain.product.repository.ProductRepository;
 import com.example.timedeal.support.ConcurrencyTestSupport.ConcurrencyResult;
@@ -56,6 +60,12 @@ class ProductServiceTest {
     @Autowired
     private KafkaTemplate<String, Object> kafkaTemplate;
 
+    @Autowired
+    private OrderEventConsumer orderEventConsumer;
+
+    @Autowired
+    private OrderStatusService orderStatusService;
+
     private Product savedProduct;
 
     // 모든 테스트는 DB와 Redis 재고가 10개인 상품으로 시작한다
@@ -94,7 +104,7 @@ class ProductServiceTest {
         assertThat(result.failures())
                 .hasSize(result.failureCount())
                 .allSatisfy(e -> assertThat(e).isInstanceOfAny(
-                        IllegalArgumentException.class,
+                        BusinessException.class,
                         ObjectOptimisticLockingFailureException.class));
     }
 
@@ -167,8 +177,8 @@ class ProductServiceTest {
 
         // 멱등성 방어를 확인할 고유한 Trace ID 발급
         String duplicateTraceId = UUID.randomUUID().toString();
-
-        OrderEvent event = new OrderEvent(userId, productId, quantity);
+        String orderNumber = UUID.randomUUID().toString();
+        OrderEvent event = new OrderEvent(orderNumber, userId, productId, quantity);
 
         // 카프카 파티션 순서 보장을 위해 Key(userId) 할당
         Message<OrderEvent> message = MessageBuilder.withPayload(event)
@@ -221,20 +231,63 @@ class ProductServiceTest {
     }
 
     @Test
-    @DisplayName("장애 상황 시뮬레이션: 재시도 3번 후 DLQ로 이동해야 한다")
-    void dlq_test() throws InterruptedException {
-        // given (재고가 없는 상품 ID 발송)
-        // 게이트키퍼(redis)를 통과하기 위해 999L 상품에 가짜 재고 1개를 넣는다
-        long dummyProductId = 999L;
-        RAtomicLong stockCounter = redissonClient.getAtomicLong("product_stock:" + dummyProductId);
+    @DisplayName("재시도를 모두 실패한 주문은 DLT로 이동해 FAILED로 저장된다")
+    void handleDlt_saves_failed_order_after_retries() {
+        // given: 컨슈머가 일부러 실패시키는 상품 ID(999L). Redis 재고 확인을 통과하도록 재고 1개를 넣는다
+        long failingProductId = 999L;
+        RAtomicLong stockCounter = redissonClient.getAtomicLong("product_stock:" + failingProductId);
         stockCounter.set(1L);
 
-        // when : 존재하지 않는 상품 ID(999L)로 주문 요청
-        redissonLockFacade.decreaseStockAndCreateOrder(999L, 1L, 1L);
+        // when
+        String orderNumber = redissonLockFacade.decreaseStockAndCreateOrder(failingProductId, 1L, 1L);
 
-        // then: 3번 재시도(2초 간격)와 DLT 이동을 위해 10초 대
-        System.out.println("===== DLQ 재처리 및 격리 대기 중 (10초) =====");
-        Thread.sleep(10000);
+        // then: 재시도(2초 간격)를 거쳐 DLT에서 FAILED로 저장될 때까지 기다린다
+        Awaitility.await()
+                .atMost(Duration.ofSeconds(15))
+                .pollInterval(Duration.ofMillis(500))
+                .untilAsserted(() ->
+                        assertThat(orderRepository.findByOrderNumber(orderNumber))
+                            .hasValueSatisfying(order -> assertThat(order.getStatus()).isEqualTo(OrderStatus.FAILED)));
+    }
+
+    @Test
+    @DisplayName("이미 결과가 저장된 주문은 DLT로 다시 와도 덮어쓰지 않는다")
+    void handleDlt_does_not_overwrite_existing_order() {
+        // given: 이미 COMPLETED로 저장된 주문과 같은 주문 번호의 이벤트
+        String orderNumber = UUID.randomUUID().toString();
+        Order completedOrder = orderRepository.save(Order.completed(orderNumber, 1L, 1L, 1L));
+        OrderEvent orderEvent = new OrderEvent(
+                orderNumber, completedOrder.getUserId(), completedOrder.getProductId(), completedOrder.getQuantity());
+
+        // when: 재시도와 상관없는 테스트라 Kafka를 거치지 않고 직접 호출한다
+        orderEventConsumer.handleDlt(orderEvent, "order-create-topic-dlt");
+
+        // then
+        assertThat(orderRepository.findByOrderNumber(orderNumber))
+                .hasValueSatisfying(order -> assertThat(order.getStatus()).isEqualTo(OrderStatus.COMPLETED));
+    }
+
+    @Test
+    @DisplayName("접수한 주문을 Consumer가 처리하면 주문 번호로 COMPLETED를 조회할 수 있다")
+    void decreaseStockWithLua_order_status_becomes_completed() {
+        // given: Consumer의 중복 검사에 걸리지 않도록 고유한 traceId를 넣는다
+        MDC.put("traceId", UUID.randomUUID().toString());
+        String orderNumber;
+
+        // when
+        try {
+            orderNumber = redissonLockFacade.decreaseStockWithLua(savedProduct.getId(), 1L, 1L);
+        } finally {
+            MDC.clear();
+        }
+
+        // then: 처리되기 전에는 PENDING이므로 COMPLETED가 될 때까지 기다린다
+        Awaitility.await()
+                .atMost(Duration.ofSeconds(15))
+                .pollInterval(Duration.ofMillis(500))
+                .untilAsserted(() ->
+                        assertThat(orderStatusService.getOrderStatus(orderNumber).status())
+                                .isEqualTo(OrderStatus.COMPLETED));
     }
 
     // 주문 이벤트마다 고유한 traceId를 넣는다. 없으면 모두 "system"이 되어 Consumer 멱등성 검사에서 첫 건 외에는 Skip된다.
@@ -255,7 +308,7 @@ class ProductServiceTest {
         assertThat(result.failures())
                 .hasSize(result.failureCount())
                 .allSatisfy(e -> assertThat(e)
-                        .isInstanceOf(IllegalArgumentException.class)
+                        .isInstanceOf(BusinessException.class)
                         .hasMessage("재고가 부족합니다."));
         assertThat(productRepository.findById(productId).orElseThrow().getStockQuantity()).isZero();
     }

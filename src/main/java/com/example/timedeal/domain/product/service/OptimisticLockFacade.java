@@ -28,7 +28,7 @@ public class OptimisticLockFacade {
                     Thread.sleep(50 + ThreadLocalRandom.current().nextLong(50));   // 50~99ms
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
-                    throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR);
+                    throw new BusinessException(ErrorCode.INTERNAL_SERVER_ERROR, ie);
                 }
             }
         }

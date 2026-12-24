@@ -23,10 +23,18 @@ public class ApiResponse<T> {
         this.data = data;
     }
 
-    public static  <T> ApiResponse<T> success(T data) {
+    public static <T> ApiResponse<T> success(T data) {
         return ApiResponse.<T>builder()
                 .code("SUCCESS")
                 .message("요청이 성공적으로 처리되었습니다")
+                .data(data)
+                .build();
+    }
+
+    public static <T> ApiResponse<T> accepted(T data) {
+        return ApiResponse.<T>builder()
+                .code("SUCCESS")
+                .message("요청이 접수되었습니다")
                 .data(data)
                 .build();
     }
