@@ -4,6 +4,7 @@ import com.example.timedeal.common.exception.BusinessException;
 import com.example.timedeal.common.exception.ErrorCode;
 import com.example.timedeal.domain.order.event.OrderEvent;
 import com.example.timedeal.domain.order.producer.OrderEventProducer;
+import com.example.timedeal.domain.order.service.OrderStatusService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RAtomicLong;
@@ -24,6 +25,7 @@ public class RedissonLockFacade {
     private final RedissonClient redissonClient;
     private final ProductService productService;
     private final OrderEventProducer orderEventProducer;
+    private final OrderStatusService orderStatusService;
 
     // Redis 분산 락 획득 후 DB에 직접 동기(Sync) 업데이트
     public void decreaseStock(Long productId, Long quantity) {
@@ -88,6 +90,8 @@ public class RedissonLockFacade {
         // 4. 이벤트 발행은 락을 푼 뒤에 한다. 발행이 느려도 다른 주문이 락을 기다리지 않게 하기 위해서다
         String orderNumber = UUID.randomUUID().toString();
         OrderEvent event = new OrderEvent(orderNumber, userId, productId, quantity);
+        // 발행보다 먼저 기록한다. 응답을 받은 클라이언트가 바로 조회해도 404가 나지 않게 하기 위해서다
+        orderStatusService.recordPending(orderNumber);
         orderEventProducer.sendOrderEvent(event);
         log.info("[분산락] 주문 이벤트 발행 성공 (남은 Redis 재고: {})", remainStock);
 
@@ -125,6 +129,8 @@ public class RedissonLockFacade {
         if (result >= 0) {
             orderNumber = UUID.randomUUID().toString();
             OrderEvent event = new OrderEvent(orderNumber, userId, productId, quantity);
+            // 발행보다 먼저 기록한다. 응답을 받은 클라이언트가 바로 조회해도 404가 나지 않게 하기 위해서다
+            orderStatusService.recordPending(orderNumber);
             orderEventProducer.sendOrderEvent(event);
             log.info("[Lua] 주문 이벤트 발행 성공 (남은 재고: {})", result);
         } else if (result == -2) {
