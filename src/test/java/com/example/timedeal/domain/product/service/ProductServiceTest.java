@@ -7,6 +7,7 @@ import com.example.timedeal.domain.order.entity.Order;
 import com.example.timedeal.domain.order.entity.OrderStatus;
 import com.example.timedeal.domain.order.event.OrderEvent;
 import com.example.timedeal.domain.order.repository.OrderRepository;
+import com.example.timedeal.domain.order.service.OrderStatusService;
 import com.example.timedeal.domain.product.entity.Product;
 import com.example.timedeal.domain.product.repository.ProductRepository;
 import com.example.timedeal.support.ConcurrencyTestSupport.ConcurrencyResult;
@@ -61,6 +62,9 @@ class ProductServiceTest {
 
     @Autowired
     private OrderEventConsumer orderEventConsumer;
+
+    @Autowired
+    private OrderStatusService orderStatusService;
 
     private Product savedProduct;
 
@@ -261,6 +265,29 @@ class ProductServiceTest {
         // then
         assertThat(orderRepository.findByOrderNumber(orderNumber))
                 .hasValueSatisfying(order -> assertThat(order.getStatus()).isEqualTo(OrderStatus.COMPLETED));
+    }
+
+    @Test
+    @DisplayName("접수한 주문을 Consumer가 처리하면 주문 번호로 COMPLETED를 조회할 수 있다")
+    void decreaseStockWithLua_order_status_becomes_completed() {
+        // given: Consumer의 중복 검사에 걸리지 않도록 고유한 traceId를 넣는다
+        MDC.put("traceId", UUID.randomUUID().toString());
+        String orderNumber;
+
+        // when
+        try {
+            orderNumber = redissonLockFacade.decreaseStockWithLua(savedProduct.getId(), 1L, 1L);
+        } finally {
+            MDC.clear();
+        }
+
+        // then: 처리되기 전에는 PENDING이므로 COMPLETED가 될 때까지 기다린다
+        Awaitility.await()
+                .atMost(Duration.ofSeconds(15))
+                .pollInterval(Duration.ofMillis(500))
+                .untilAsserted(() ->
+                        assertThat(orderStatusService.getOrderStatus(orderNumber).status())
+                                .isEqualTo(OrderStatus.COMPLETED));
     }
 
     // 주문 이벤트마다 고유한 traceId를 넣는다. 없으면 모두 "system"이 되어 Consumer 멱등성 검사에서 첫 건 외에는 Skip된다.

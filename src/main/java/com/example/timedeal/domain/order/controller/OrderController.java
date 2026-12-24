@@ -2,9 +2,13 @@ package com.example.timedeal.domain.order.controller;
 
 import com.example.timedeal.common.response.ApiResponse;
 import com.example.timedeal.domain.order.dto.OrderCreateRequest;
+import com.example.timedeal.domain.order.dto.OrderCreateResponse;
+import com.example.timedeal.domain.order.dto.OrderStatusResponse;
+import com.example.timedeal.domain.order.service.OrderStatusService;
 import com.example.timedeal.domain.product.service.RedissonLockFacade;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
 
 @RestController
@@ -13,25 +17,38 @@ import org.springframework.web.bind.annotation.*;
 public class OrderController {
 
     private final RedissonLockFacade redissonLockFacade;
+    private final OrderStatusService orderStatusService;
 
+    /**
+     * 분산 락을 잡고 재고를 차감하는 주문 API
+     */
     @PostMapping("/{productId}")
-    public ApiResponse<String> createOrder(
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    public ApiResponse<OrderCreateResponse> createOrder(
             @PathVariable Long productId,
             @Valid @RequestBody OrderCreateRequest request
             ) {
-        redissonLockFacade.decreaseStockAndCreateOrder(productId, request.userId(), request.quantity());
-        return ApiResponse.success("주문 요청이 성공적으로 접수되었습니다. (분산 락)");
+        String orderNumber = redissonLockFacade.decreaseStockAndCreateOrder(productId, request.userId(), request.quantity());
+        return ApiResponse.accepted(new OrderCreateResponse(orderNumber));
     }
 
     /**
-     * Lua Script 기반 타임딜 주문 API (성능 최적화 버전)
+     * 재고 확인과 차감을 Lua 스크립트로 처리하는 주문 API
      */
     @PostMapping("/lua/{productId}")
-    public ApiResponse<String> createOrderWithLua(
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    public ApiResponse<OrderCreateResponse> createOrderWithLua(
             @PathVariable Long productId,
             @Valid @RequestBody OrderCreateRequest request
     ) {
-        redissonLockFacade.decreaseStockWithLua(productId, request.userId(), request.quantity());
-        return ApiResponse.success("주문 요청이 성공적으로 접수되었습니다. (Lua Script)");
+        String orderNumber = redissonLockFacade.decreaseStockWithLua(productId, request.userId(), request.quantity());
+        return ApiResponse.accepted(new OrderCreateResponse(orderNumber));
+    }
+
+    @GetMapping("/{orderNumber}")
+    public ApiResponse<OrderStatusResponse> getOrderStatus(
+            @PathVariable String orderNumber
+    ) {
+        return ApiResponse.success(orderStatusService.getOrderStatus(orderNumber));
     }
 }

@@ -34,12 +34,12 @@ export default function () {
 
   const res = http.post(url, payload, params);
 
-  if (res.status !== 200) {
+  if (res.status !== 202) {
     console.error(`[요청 실패] Status: ${res.status}, 응답: ${res.body}`);
   }
 
   check(res, {
-    'is status 200': (r) => r.status === 200,
+    'is status 202': (r) => r.status === 202,
   });
 
   sleep(0.1);
