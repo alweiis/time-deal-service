@@ -69,13 +69,20 @@ Redis 재고는 새 주문을 받을 수 있는 수량이고, DB 재고는 저�
 
 구현: [OrderStatusService](src/main/java/com/example/timedeal/domain/order/service/OrderStatusService.java), [OrderController](src/main/java/com/example/timedeal/domain/order/controller/OrderController.java)
 
-### 3. 중복 이벤트 방어와 재시도
+### 3. 중복 방어와 재시도
 
-Consumer는 Redis `setIfAbsent`로 `traceId` 기반 멱등 키를 선점하고, 키가 있으면 중복 이벤트로 판단해 건너뜁니다. 선점에 성공하면 DB 재고 차감과 주문 저장을 하나의 DB 트랜잭션으로 처리합니다.
+중복은 두 곳에서 생기고, 알아볼 수 있는 값이 달라 따로 막습니다.
+
+| 중복이 생기는 경우 | 확인하는 값 | 막는 방법 |
+| --- | --- | --- |
+| 클라이언트가 같은 주문 요청을 다시 보냄 | 클라이언트가 만든 `Idempotency-Key` 헤더 | Redis 재고를 차감하기 전에 `setIfAbsent`로 키를 저장하고, 성공한 요청만 접수 |
+| Kafka가 같은 이벤트를 다시 전달함 | 서버가 만든 주문 번호 | 재고 차감·주문 저장과 같은 DB 트랜잭션에서 저장된 주문이 있는지 확인. 동시에 처리되면 unique 제약이 막음 |
+
+처음에는 Consumer도 Redis 멱등 키로 중복을 확인했습니다. 하지만 DB가 롤백돼도 키가 남아 재시도된 주문이 유실되는 결함이 있어, 확인을 DB 트랜잭션 안으로 옮겼습니다. 재현과 해결 과정은 [재시도된 주문이 사라진 이유](docs/troubleshooting/idempotency.md)에 정리했습니다.
 
 재시도 대상 예외에는 2초 고정 백오프를 적용하고, 최초 처리를 포함해 총 3회 실패하면 DLT로 격리한 뒤 주문을 `FAILED`로 저장합니다.
 
-구현: [OrderEventProducer](src/main/java/com/example/timedeal/domain/order/producer/OrderEventProducer.java), [OrderEventConsumer](src/main/java/com/example/timedeal/domain/order/consumer/OrderEventConsumer.java)
+구현: [OrderIdempotencyService](src/main/java/com/example/timedeal/domain/order/service/OrderIdempotencyService.java), [OrderEventProducer](src/main/java/com/example/timedeal/domain/order/producer/OrderEventProducer.java), [OrderEventConsumer](src/main/java/com/example/timedeal/domain/order/consumer/OrderEventConsumer.java)
 
 ### 4. 요청 추적
 
@@ -86,6 +93,8 @@ Consumer는 Redis `setIfAbsent`로 `traceId` 기반 멱등 키를 선점하고, 
 ### 동시성·비동기 처리 테스트
 
 [ProductServiceTest](src/test/java/com/example/timedeal/domain/product/service/ProductServiceTest.java)의 분산 락·Lua 주문 테스트는 각각 재고 10개에 주문 작업 100개를 제출하고, Awaitility로 Consumer 처리가 끝나길 기다린 뒤 **DB 재고 0 · Redis 재고 0 · 주문 10건**을 함께 확인합니다. DB 재고를 직접 차감하는 방식(버전 검사만, 비관적 락, 낙관적 락, 분산 락)의 테스트도 있습니다. 모든 동시성 테스트는 성공 수와 함께 실패한 작업의 예외 종류까지 확인합니다. 접수한 주문이 `COMPLETED`로 조회되는지, 재시도를 모두 실패한 주문이 `FAILED`로 저장되는지도 같은 클래스에서 확인합니다. [RedissonLockFacadeTest](src/test/java/com/example/timedeal/domain/product/service/RedissonLockFacadeTest.java)는 이벤트 발행이 느려져도 분산 락 주문이 락 대기 시간 초과로 실패하지 않는지 확인합니다.
+
+중복 방어는 두 클래스에서 확인합니다. [OrderEventConsumerTest](src/test/java/com/example/timedeal/domain/order/consumer/OrderEventConsumerTest.java)는 처리에 실패한 이벤트가 다시 전달되면 주문을 저장하고, 이미 처리한 이벤트는 건너뛰는지 확인합니다. [OrderIdempotencyServiceTest](src/test/java/com/example/timedeal/domain/order/service/OrderIdempotencyServiceTest.java)는 같은 `Idempotency-Key`로 100번 동시에 요청해도 한 번만 접수되는지 확인합니다.
 
 [GitHub Actions](.github/workflows/ci.yml)는 `main`의 push와 pull request에서 Redis·Kafka 서비스 컨테이너를 띄우고 `./gradlew clean build`로 전체 테스트를 실행합니다.
 
@@ -124,9 +133,9 @@ k6 run -e TARGET=lua -e RATE=500 scripts/k6/scenarios/order-throughput.js
 
 | # | 한계 | 영향 | 상태 |
 | --- | --- | --- | --- |
-| 1 | Redis 멱등 키를 DB 저장보다 먼저 선점함 | DB 저장이 실패해 재시도될 때 중복으로 판단되어 처리가 생략되고, 주문이 유실될 수 있음. 이때 주문 상태는 `PENDING`에 머묾 | 예정 |
-| 2 | Kafka 발행 결과를 확인하지 않음 | Redis 선점 후 발행이 실패하면 재고만 차감되고 주문은 남지 않음. 이때 주문 상태는 `PENDING`에 머묾 | 예정 |
-| 3 | 멱등 키가 서버가 만든 `traceId` | Kafka 재전달은 막지만, 사용자가 같은 주문을 다시 보내는 경우는 막지 못함 | 예정 |
+| 1 | Redis 멱등 키를 DB 저장보다 먼저 선점함 | DB 저장이 실패해 재시도될 때 중복으로 판단되어 처리가 생략되고, 주문이 유실될 수 있음. 이때 주문 상태는 `PENDING`에 머묾 | 완료 ([원인과 해결](docs/troubleshooting/idempotency.md)). 결함을 테스트로 재현하고([커밋](https://github.com/alweiis/time-deal-service/commit/7e160cc37a7a90547f12e653f6ba82bc5dd8e98f)), 중복 확인을 DB 트랜잭션 안으로 옮김([커밋](https://github.com/alweiis/time-deal-service/commit/a7aec8c753b93c8ee5aac12be8f9ae53b0e76ac5)) |
+| 2 | Kafka 발행 결과를 확인하지 않음 | Redis 선점 후 발행이 실패하면 재고만 차감되고 주문은 남지 않음. 이때 주문 상태는 `PENDING`에 머묾. 차감 직후 서버가 멈춰도 재고만 줄어듦 | 예정 |
+| 3 | 멱등 키가 서버가 만든 `traceId` | Kafka 재전달은 막지만, 사용자가 같은 주문을 다시 보내는 경우는 막지 못함 | 완료. Kafka 재전달은 주문 번호로, 클라이언트의 재요청은 `Idempotency-Key`로 막음([커밋](https://github.com/alweiis/time-deal-service/commit/71a6128a3fa30c1c8639a531e9b3733588ac815f)). 헤더를 보내지 않은 요청은 중복을 확인하지 않음 |
 | 4 | 락 없는 동시성 테스트가 통과함 | 락이 필요한 문제 상황을 테스트가 재현하지 못함 | 완료 ([원인 분석](docs/troubleshooting/lock-free-test-passed.md)). 테스트 도우미가 실패를 세지 않았고, 이후 추가된 `@Version`이 충돌을 막고 있었음. 도우미가 예외를 집계하게 하고([커밋](https://github.com/alweiis/time-deal-service/commit/6d5d0f28b7533fad1f14a7b14564390ecf181632)), 버전 충돌과 재고 정합성을 검증하는 테스트로 바꿈([커밋](https://github.com/alweiis/time-deal-service/commit/4f56d55910c95d0f13a72d002da14b14d0cc7032)) |
 | 5 | Lua 주문 경로의 최종 상태 테스트 없음 | 기본 주문 경로의 정합성이 테스트로 보장되지 않음 | 완료. `lua_script_no_oversell`이 DB·Redis 재고와 주문 수를 함께 확인 |
 | 6 | 같은 조건의 성능 수치 없음 | 락 방식 간 차이를 수치로 설명할 수 없음 | 완료 ([기준 측정](docs/performance/baseline.md)) |
@@ -136,7 +145,7 @@ k6 run -e TARGET=lua -e RATE=500 scripts/k6/scenarios/order-throughput.js
 ### 시행착오와 배운 점
 
 - **응답이 빨라진 뒤에는 최종 상태를 봐야 했습니다.** 접수 응답만으로는 주문이 저장됐는지 알 수 없어서, 테스트도 시간이 아니라 처리 완료 상태를 기다리도록 바꿨습니다. 처음에는 고정 10초를 기다렸지만, 지금은 Consumer 처리가 끝났는지를 조건으로 확인합니다. ([Awaitility 적용 커밋](https://github.com/alweiis/time-deal-service/commit/aa5824389215b9dfac4b2467f2bd93d9ea822b78))
-- **멱등 키는 무엇을 키로 삼느냐에 따라 막는 범위가 달라집니다.** `traceId`를 써 보며 이 점을 확인했고, 위 3번 개선 과제로 정리했습니다.
+- **멱등 키는 무엇을 키로 삼느냐에 따라 막는 범위가 달라집니다.** 서버가 요청마다 만드는 값으로는 Kafka의 재전달만 알아볼 수 있었고, 클라이언트의 재요청을 막으려면 클라이언트가 만든 키가 필요했습니다.
 
 ## 아키텍처와 기술 스택
 
@@ -151,19 +160,20 @@ sequenceDiagram
     participant Consumer as Order Consumer
     participant DB
 
-    Client->>API: 주문 요청
+    Client->>API: 주문 요청 (Idempotency-Key)
+    API->>Redis: 처음 온 키인지 확인하고 저장
     API->>Redis: Lua로 재고 확인과 차감
     Redis-->>API: 차감 후 남은 재고
     API->>Redis: 주문 번호로 PENDING 기록
     API->>Kafka: 주문 이벤트 send 호출
+    API->>Redis: 키에 주문 번호 저장
 
     par 주문 접수 응답
         API-->>Client: 202 Accepted와 주문 번호, 전송 완료 결과 미대기
     and 비동기 주문 저장
         Kafka->>Consumer: 이벤트 전달
-        Consumer->>Redis: traceId 멱등 키 선점
-        Redis-->>Consumer: 멱등 키 선점 성공
-        Consumer->>DB: 트랜잭션 안에서 재고 차감과 주문 저장 (COMPLETED)
+        Consumer->>DB: 트랜잭션 안에서 주문 번호로 중복 확인
+        Consumer->>DB: 재고 차감과 주문 저장 (COMPLETED)
         DB-->>Consumer: Commit
     end
 
@@ -177,7 +187,7 @@ sequenceDiagram
     end
 ```
 
-Lua 주문 경로의 정상 처리와 상태 조회 흐름입니다. HTTP 응답과 Consumer 처리는 독립적으로 진행합니다. 처리에 실패해 재시도까지 모두 실패하면 이벤트를 DLT로 보내고 주문을 `FAILED`로 저장합니다.
+Lua 주문 경로의 정상 처리와 상태 조회 흐름입니다. `Idempotency-Key`를 보내지 않으면 키 확인과 저장은 건너뜁니다. HTTP 응답과 Consumer 처리는 독립적으로 진행합니다. 처리에 실패해 재시도까지 모두 실패하면 이벤트를 DLT로 보내고 주문을 `FAILED`로 저장합니다.
 
 ### 기술 스택
 
@@ -185,7 +195,7 @@ Lua 주문 경로의 정상 처리와 상태 조회 흐름입니다. HTTP 응답
 | --- | --- | --- |
 | 애플리케이션 | Java 17, Spring Boot 3.5 | 주문 접수·상태 조회 API와 요청 값 검증 |
 | 데이터 | Spring Data JPA, H2 | 상품·주문 저장, DB 락 비교. H2는 별도 설치 없이 로컬에서 바로 실행하는 인메모리 DB |
-| 재고·락 | Redis, Redisson, Lua Script | 재고 선점(Lua), 분산 락(Redisson), 접수 상태와 이벤트 중복 확인 키 저장 |
+| 재고·락 | Redis, Redisson, Lua Script | 재고 선점(Lua), 분산 락(Redisson), 접수 상태와 `Idempotency-Key` 저장 |
 | 메시징 | Apache Kafka, Spring Kafka | 주문 이벤트 전달, 재시도·DLT 처리 |
 | 관측 | MDC, Actuator, Micrometer, Prometheus, Grafana | `traceId`로 로그 연결, 요청률·지연·JVM 상태 확인 |
 | 테스트·빌드 | JUnit 5, AssertJ, Awaitility, k6, Gradle, GitHub Actions | 동시성·비동기 결과 검증, 부하 테스트, 빌드와 CI |
@@ -211,6 +221,7 @@ curl -X POST \
 
 curl -X POST "http://localhost:8080/api/v1/orders/lua/1" \
   -H "Content-Type: application/json" \
+  -H "Idempotency-Key: $(uuidgen)" \
   -d '{"userId":100,"quantity":1}'
 
 curl "http://localhost:8080/api/v1/orders/{orderNumber}"
@@ -228,7 +239,7 @@ curl "http://localhost:8080/api/v1/orders/{orderNumber}"
 | `GET /actuator/health` | 상태 확인 |
 | `GET /actuator/prometheus` | 메트릭 조회 |
 
-주문 요청의 `userId`는 필수이며 `quantity`는 1 이상이어야 합니다.
+주문 요청의 `userId`는 필수이며 `quantity`는 1 이상이어야 합니다. `Idempotency-Key` 헤더는 선택입니다. 같은 사용자가 같은 키로 다시 요청하면 새로 접수하지 않고 처음 주문 번호를 응답합니다. 키는 접수한 뒤 1일 동안 유지됩니다.
 
 <details>
 <summary>응답 예시와 주요 오류</summary>
@@ -272,6 +283,7 @@ curl "http://localhost:8080/api/v1/orders/{orderNumber}"
 | 없는 주문 번호 조회 | `404 ORDER_001` |
 | 없는 주소 | `404 COMMON_404` |
 | 지원하지 않는 HTTP 메서드 | `405 COMMON_405` |
+| 같은 `Idempotency-Key`의 요청을 아직 접수하는 중 | `409 ORDER_002` |
 | 분산 락 획득 실패 | `500 COMMON_500` |
 
 테스트 준비 API는 공통 JSON 응답 대신 완료 문자열을 반환합니다.
@@ -321,4 +333,4 @@ Redis에는 네 종류의 키를 사용합니다.
 | `product_stock:{productId}` | 주문 접수 단계의 가용 재고 |
 | `product_lock:{productId}` | 분산 락 방식의 상품별 락 |
 | `order:status:{orderNumber}` | 접수한 주문의 `PENDING` 기록 (1일 뒤 만료) |
-| `idempotency:order:{traceId}` | Consumer의 이벤트 중복 확인 |
+| `order:idempotency:{userId}:{Idempotency-Key}` | 같은 주문 요청의 중복 접수 방지 (접수 중 2분, 접수 후 1일 뒤 만료) |

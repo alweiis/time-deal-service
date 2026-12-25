@@ -4,6 +4,7 @@ import com.example.timedeal.common.exception.BusinessException;
 import com.example.timedeal.common.exception.ErrorCode;
 import com.example.timedeal.domain.order.dto.OrderCreateRequest;
 import com.example.timedeal.domain.order.dto.OrderStatusResponse;
+import com.example.timedeal.domain.order.service.OrderIdempotencyService;
 import com.example.timedeal.domain.order.service.OrderStatusService;
 import com.example.timedeal.domain.product.service.RedissonLockFacade;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -16,6 +17,10 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 
+import java.util.function.Supplier;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -38,6 +43,9 @@ class OrderControllerTest {
     @MockitoBean
     private OrderStatusService orderStatusService;
 
+    @MockitoBean
+    private OrderIdempotencyService orderIdempotencyService;
+
     @Test
     @DisplayName("분산 락 주문을 접수하면 202와 주문 번호를 응답한다")
     void createOrder_returns_accepted_with_order_number() throws Exception {
@@ -46,12 +54,16 @@ class OrderControllerTest {
         Long userId = 1L;
         Long quantity = 2L;
         String orderNumber = "test-order-number";
+        String idempotencyKey = "test-idempotency-key";
+        when(orderIdempotencyService.executeOnce(eq(userId), eq(idempotencyKey), any()))
+                .thenAnswer(invocation -> invocation.<Supplier<String>>getArgument(2).get());
 
         OrderCreateRequest request = new OrderCreateRequest(userId, quantity);
         when(redissonLockFacade.decreaseStockAndCreateOrder(productId, userId, quantity)).thenReturn(orderNumber);
 
         // when
         ResultActions result = mockMvc.perform(post("/api/v1/orders/{productId}", productId)
+                .header("Idempotency-Key", idempotencyKey)
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(objectMapper.writeValueAsString(request)));
 
@@ -69,12 +81,16 @@ class OrderControllerTest {
         Long userId = 1L;
         Long quantity = 2L;
         String orderNumber = "test-order-number";
+        String idempotencyKey = "test-idempotency-key";
+        when(orderIdempotencyService.executeOnce(eq(userId), eq(idempotencyKey), any()))
+                .thenAnswer(invocation -> invocation.<Supplier<String>>getArgument(2).get());
 
         OrderCreateRequest request = new OrderCreateRequest(userId, quantity);
         when(redissonLockFacade.decreaseStockWithLua(productId, userId, quantity)).thenReturn(orderNumber);
 
         // when
         ResultActions result = mockMvc.perform(post("/api/v1/orders/lua/{productId}", productId)
+                .header("Idempotency-Key", idempotencyKey)
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(objectMapper.writeValueAsString(request)));
 
