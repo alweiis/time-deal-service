@@ -19,6 +19,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.doThrow;
 
@@ -71,6 +72,25 @@ class OrderEventConsumerTest {
         // then
         assertThat(orderRepository.findByOrderNumber(orderNumber))
                 .hasValueSatisfying(order -> assertThat(order.getStatus()).isEqualTo(OrderStatus.COMPLETED));
+        assertThat(productRepository.findById(productId).orElseThrow().getStockQuantity()).isEqualTo(9L);
+    }
+
+    @Test
+    @DisplayName("이미 처리한 주문 이벤트가 다시 전달되면 예외 없이 건너뛰고 재고를 한 번만 차감한다")
+    void duplicate_event_after_success_is_processed_once() {
+        // given
+        Product product = productRepository.saveAndFlush(new Product("아이폰 17", 1500000L, 10L));
+        Long productId = product.getId();
+        String traceId = UUID.randomUUID().toString();
+        OrderEvent orderEvent = new OrderEvent(UUID.randomUUID().toString(), 1L, productId, 1L);
+
+        // when: 첫 번째 전달은 성공하고, 같은 이벤트가 다시 전달된다
+        orderEventConsumer.consumeOrderEvent(orderEvent, traceId);
+
+        // then: 예외가 나면 불필요한 재시도를 거쳐 DLT로 가므로, 정상으로 끝나는지도 확인한다
+        assertThatCode(() -> orderEventConsumer.consumeOrderEvent(orderEvent, traceId))
+                .doesNotThrowAnyException();
+        assertThat(orderRepository.count()).isEqualTo(1L);
         assertThat(productRepository.findById(productId).orElseThrow().getStockQuantity()).isEqualTo(9L);
     }
 }
