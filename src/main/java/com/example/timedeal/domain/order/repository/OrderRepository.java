@@ -9,4 +9,5 @@ public interface OrderRepository extends JpaRepository<Order, Long> {
 
     long countByProductId(Long productId);
     Optional<Order> findByOrderNumber(String orderNumber);
+    boolean existsByOrderNumber(String orderNumber);
 }

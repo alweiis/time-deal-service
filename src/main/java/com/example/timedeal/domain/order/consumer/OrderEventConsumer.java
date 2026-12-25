@@ -6,8 +6,6 @@ import com.example.timedeal.domain.order.repository.OrderRepository;
 import com.example.timedeal.domain.product.service.ProductService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.redisson.api.RBucket;
-import org.redisson.api.RedissonClient;
 import org.slf4j.MDC;
 import org.springframework.kafka.annotation.DltHandler;
 import org.springframework.kafka.annotation.KafkaListener;
@@ -18,7 +16,6 @@ import org.springframework.retry.annotation.Backoff;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.time.Duration;
 import java.util.Optional;
 
 @Slf4j
@@ -28,7 +25,6 @@ public class OrderEventConsumer {
 
     private final ProductService productService;
     private final OrderRepository orderRepository;
-    private final RedissonClient redissonClient;
 
     @RetryableTopic(backoff = @Backoff(delay = 2000))
     @Transactional
@@ -49,15 +45,10 @@ public class OrderEventConsumer {
                 throw new RuntimeException("DB 장애 발생 시뮬레이션!");
             }
 
-            String idempotencyKey = "idempotency:order:" + traceId;
-            RBucket<String> bucket = redissonClient.getBucket(idempotencyKey);
-
-            // setIfAbsent: 키가 없으면 "PROCESSED"를 저장하고 true 반환. 이미 있으면 false 반환. (TTL: 1일)
-            boolean isNewMessage = bucket.setIfAbsent("PROCESSED", Duration.ofDays(1));
-
-            if (!isNewMessage) {
-                // 이미 처리된 TraceID라면 조용히 무시(Skip)하고 메서드 종료
-                log.warn("[멱등성 방어] 이미 처리된 주문 이벤트입니다. Skip 처리. TraceID: {}", traceId);
+            // 주문 저장과 같은 DB에서 확인해야 롤백된 이벤트를 처리된 것으로 착각하지 않는다
+            // 동시에 들어온 중복은 order_number의 unique 제약이 막는다
+            if (orderRepository.existsByOrderNumber(orderEvent.orderNumber())) {
+                log.warn("이미 처리된 주문 이벤트라 건너뜀, 주문번호: {}", orderEvent.orderNumber());
                 return;
             }
 
