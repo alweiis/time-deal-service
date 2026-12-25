@@ -162,7 +162,7 @@ class ProductServiceTest {
     @Test
     @DisplayName("재시도를 모두 실패한 주문은 DLT로 이동해 FAILED로 저장된다")
     void handleDlt_saves_failed_order_after_retries() {
-        // given: 컨슈머가 일부러 실패시키는 상품 ID(999L). Redis 재고 확인을 통과하도록 재고 1개를 넣는다
+        // given: Consumer가 일부러 실패시키는 상품 ID(999L). Redis 재고 확인을 통과하도록 재고 1개를 넣는다
         long failingProductId = 999L;
         RAtomicLong stockCounter = redissonClient.getAtomicLong("product_stock:" + failingProductId);
         stockCounter.set(1L);
@@ -199,7 +199,7 @@ class ProductServiceTest {
     @Test
     @DisplayName("접수한 주문을 Consumer가 처리하면 주문 번호로 COMPLETED를 조회할 수 있다")
     void decreaseStockWithLua_order_status_becomes_completed() {
-        // given: Consumer의 중복 검사에 걸리지 않도록 고유한 traceId를 넣는다
+        // given: 실제 요청에서 MdcInterceptor가 하는 것처럼 traceId를 넣는다
         MDC.put("traceId", UUID.randomUUID().toString());
         String orderNumber;
 
@@ -219,7 +219,7 @@ class ProductServiceTest {
                                 .isEqualTo(OrderStatus.COMPLETED));
     }
 
-    // 주문 이벤트마다 고유한 traceId를 넣는다. 없으면 모두 "system"이 되어 Consumer 멱등성 검사에서 첫 건 외에는 Skip된다.
+    // 실제 요청에서 MdcInterceptor가 하는 것처럼 작업마다 고유한 traceId를 넣는다. 로그에서 주문을 구분할 수 있다
     private Runnable withTraceId(Runnable task) {
         return () -> {
             MDC.put("traceId", UUID.randomUUID().toString());
@@ -231,7 +231,7 @@ class ProductServiceTest {
         };
     }
 
-    // DB에서 직접 재고를 차감하는 경로: 처음 재고만큼만 성공하고, 나머지는 모두 재고 부족으로 실패하며, DB 재고가 0인지 확인한다.
+    // DB에서 직접 재고를 차감하는 경로: 처음 재고만큼만 성공하고, 나머지는 모두 재고 부족으로 실패하며, DB 재고가 0인지 확인한다
     private void assertDbSoldOutWithoutOversell(Long productId, ConcurrencyResult result, int initialStock) {
         assertThat(result.successCount()).isEqualTo(initialStock);
         assertThat(result.failures())
@@ -242,7 +242,7 @@ class ProductServiceTest {
         assertThat(productRepository.findById(productId).orElseThrow().getStockQuantity()).isZero();
     }
 
-    // 처음 재고만큼만 성공하고, 나머지는 모두 품절로 실패하며, Redis·DB 재고와 주문 수가 맞는지 확인한다.
+    // 처음 재고만큼만 성공하고, 나머지는 모두 품절로 실패하며, Redis·DB 재고와 주문 수가 맞는지 확인한다
     private void assertSoldOutWithoutOversell(Long productId, ConcurrencyResult result, int initialStock) {
         assertThat(result.successCount()).isEqualTo(initialStock);
         assertThat(result.failures())
