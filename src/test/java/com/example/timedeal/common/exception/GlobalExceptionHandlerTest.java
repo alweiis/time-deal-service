@@ -1,6 +1,7 @@
 package com.example.timedeal.common.exception;
 
 import com.example.timedeal.domain.order.controller.OrderController;
+import com.example.timedeal.domain.order.service.OrderIdempotencyService;
 import com.example.timedeal.domain.order.service.OrderStatusService;
 import com.example.timedeal.domain.product.service.RedissonLockFacade;
 import org.junit.jupiter.api.DisplayName;
@@ -35,6 +36,9 @@ class GlobalExceptionHandlerTest {
 
     @MockitoBean
     private OrderStatusService orderStatusService;
+
+    @MockitoBean
+    private OrderIdempotencyService orderIdempotencyService;
 
     @Test
     @DisplayName("요청 본문이 없으면 400과 COMMON_001을 응답한다")
