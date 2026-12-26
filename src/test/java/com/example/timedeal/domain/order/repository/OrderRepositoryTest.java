@@ -3,6 +3,7 @@ package com.example.timedeal.domain.order.repository;
 import com.example.timedeal.config.JpaConfig;
 import com.example.timedeal.domain.order.entity.Order;
 import com.example.timedeal.domain.order.entity.OrderStatus;
+import com.example.timedeal.support.TestcontainersConfig;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -18,7 +19,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @DataJpaTest
-@Import(JpaConfig.class)
+@Import({JpaConfig.class, TestcontainersConfig.class})
 class OrderRepositoryTest {
 
     @Autowired

@@ -6,12 +6,14 @@ import com.example.timedeal.domain.order.repository.OrderRepository;
 import com.example.timedeal.domain.product.entity.Product;
 import com.example.timedeal.domain.product.repository.ProductRepository;
 import com.example.timedeal.domain.product.service.ProductService;
+import com.example.timedeal.support.TestcontainersConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.redisson.api.RedissonClient;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.annotation.Import;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
@@ -26,6 +28,7 @@ import static org.mockito.Mockito.doThrow;
 // 재전달을 직접 호출로 만들기 위해 Kafka 리스너는 켜지 않는다
 @SpringBootTest(properties = "spring.kafka.listener.auto-startup=false")
 @ActiveProfiles("test")
+@Import(TestcontainersConfig.class)
 class OrderEventConsumerTest {
 
     @Autowired
