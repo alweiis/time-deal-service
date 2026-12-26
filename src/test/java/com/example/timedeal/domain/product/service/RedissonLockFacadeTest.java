@@ -5,6 +5,7 @@ import com.example.timedeal.domain.order.event.OrderEvent;
 import com.example.timedeal.domain.order.producer.OrderEventProducer;
 import com.example.timedeal.domain.order.service.OrderStatusService;
 import com.example.timedeal.support.ConcurrencyTestSupport.ConcurrencyResult;
+import com.example.timedeal.support.TestcontainersConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -12,6 +13,7 @@ import org.junit.jupiter.api.Test;
 import org.redisson.api.RedissonClient;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.annotation.Import;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
@@ -25,6 +27,7 @@ import static org.mockito.Mockito.doAnswer;
 // Kafka 발행을 가짜로 바꿔, 발행이 느린 상황과 발행하는 순간의 상태를 확인한다. Consumer는 띄우지 않는다
 @SpringBootTest(properties = "spring.kafka.listener.auto-startup=false")
 @ActiveProfiles("test")
+@Import(TestcontainersConfig.class)
 class RedissonLockFacadeTest {
 
     private static final Long PRODUCT_ID = 100L;

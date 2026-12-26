@@ -86,7 +86,7 @@
 ## 다시 측정하는 방법
 
 ```bash
-docker compose up -d redis zookeeper kafka
+docker compose up -d mysql redis zookeeper kafka
 ./gradlew bootJar
 java -jar build/libs/timedeal-0.0.1-SNAPSHOT.jar
 
